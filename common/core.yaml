@@ -1,0 +1,3057 @@
+# =============================================================
+# Flight Radar 桌面擺件 — Phase 1.5(UI 改用 LVGL,解決閃爍/延遲)
+# 板子:esp32-s3-5inch-rgb-001(腳位/時序已實機驗證)
+#
+# 功能:
+#   • WiFi 配置頁:熱點「Radar-Setup」(密碼 12345678)→ captive portal
+#   • Home Assistant 自動發現;背光/重啟/WiFi訊號/螢幕按鈕 = HA 實體
+#   • HA 氣候讀數示範:換掉 sensor.YOUR_TEMPERATURE_SENSOR
+#   • LVGL UI:只重繪變動區域 → 無黑屏閃爍
+#   • OTA:改韌體走 WiFi,esphome run 會自動選
+# =============================================================
+
+substitutions:
+  # 掃描線動畫的更新間隔。1024x600 的 S3 板(5B、7B)在入口檔改成 60ms:面板像素時脈 30MHz,
+  # 光面板掃描就吃掉約 60MB/s 的 PSRAM 頻寬,雷達畫布又大 1.56 倍,30ms 一幀時 CPU 頂滿、只剩 16–23 FPS
+  sweep_ms: 30ms
+  # 主迴圈多久跑一輪(ms,ESPHome 預設 16)。掃描線也設 16ms 時兩個節拍會互相錯過,常常多等一輪
+  loop_ms: "16"
+
+  # 預設位置與時區(各入口檔可用 substitutions 覆寫;預設維持台北)
+  default_lat: "25.0330"
+  default_lon: "121.5654"
+  default_range_km: "50"
+  default_tz_sel: "0"
+  default_data_src: "0"
+  default_units_imperial: "false"
+
+  # 韌體版本,顯示在 SYS 頁最後一行。發版時改這裡(tools/build_release.sh 會核對跟 VERSION 一致)
+  fw_version: "v1.6.22-p4"
+
+esphome:
+  name: flight-radar
+  friendly_name: Flight Radar
+  platformio_options:
+    lib_deps:
+      - kikuchan98/pngle@^1.0.0
+    # ---- LVGL 9:平行繪圖單元(把渲染分到第二顆核心)----
+    # LVGL 9 把繪製拆成 draw unit + draw task 佇列。開了 OS 之後,LVGL 會替每個
+    # 軟體繪圖單元開一條 FreeRTOS 執行緒(lv_draw_sw.c 的 lv_draw_sw_init),
+    # 任務就能同時被兩條執行緒消化;ESP32-S3/P4 都是雙核,第二顆核心原本閒著。
+    # LVGL 8 沒有這個機制,所以這是「升級 9 才拿得到」的加速。
+    #
+    # 為什麼用 build_flags 而不是 lvgl: 的選項:ESPHome 沒有把這些開出來,但它
+    # 產生 lv_conf.h 時會跳過任何已出現在 build_flags 裡的 LV_* 定義
+    # (components/lvgl/__init__.py 的 generate_lv_conf_h),所以這裡設得進去。
+    #
+    # >>> 實測結論:在這個 UI 上反而更慢,預設關閉 <<<
+    # 5B 實機:開了之後 lvgl 慢操作變成 631~708ms、掃描線的延遲感變重,而且兩條
+    # 執行緒的 16KB 內部堆疊又把 TLS 擠爆(Dynamic Impl: alloc(16937) failed)。
+    # 原因推測:本專案的畫面是「很多小任務」(標籤、線段),每個任務都要付一次
+    # 執行緒同步成本,而任務本身的工作量很小,管理成本吃掉了平行化的好處。
+    # 想再試就把下面四行取消註解(開機 log 的 dump_config 會印 SW draw units)。
+    #build_flags:
+    #  - "-DLV_USE_OS=2"                     # 2 = LV_OS_FREERTOS(lv_conf_internal.h)
+    #  - "-DLV_DRAW_SW_DRAW_UNIT_CNT=2"      # 兩個軟體繪圖單元 = 兩條 swdraw 執行緒
+    #  - "-DLV_USE_FREERTOS_TASK_NOTIFY=1"   # 用 task notify 同步,比號誌快;ESPHome
+    #                                        # 預設會把它壓成 0,這裡設回 LVGL 的預設
+    #  # 堆疊大小要 x4:LVGL 的 lv_freertos.c 把 usStackSize 除以 sizeof(StackType_t)
+    #  # 才丟給 xTaskCreate(vanilla FreeRTOS 的堆疊深度以「字」計),但 ESP-IDF 的
+    #  # xTaskCreate 收的是「位元組」。照 LVGL 預設 8KB 會變成實際 2KB → 繪圖執行緒
+    #  # 爆堆疊。32768/4 = 實際 8KB/條,兩條共 16KB 內部 RAM。
+    #  - "-DLV_DRAW_THREAD_STACK_SIZE=32768"
+    # LVGL 只編 YAML 用到的元件;鬧鐘設定頁的時間捲輪是 alarm_ui.h 用 C++ 建的,要自己打開
+    # (各板的 build_flags 會跟這裡合併)
+    build_flags:
+      - "-DLV_USE_ROLLER=1"
+  includes:
+    - esphome_compat.h     # ESPHome 2026.6 ~ 2026.12 API differences (timezone, Wi-Fi SSID)
+    - map_tiles.h          # 取代 map_data.h:地圖改成執行期從 maps 分割區載入
+    - presets.h            # discussion #18 預設地點(PLAN_PRESETS.md)
+    - aircraft_db.h        # 產生器:tools/make_aircraft_db.py(機型輪廓 + 規格表)
+    - tz_db.h              # 產生器:tools/make_tz_db.py(時區 AUTO 用的 IANA→POSIX 表)
+    - web_pw.h             # 網頁密碼(選用)
+    - radar_fetch.h
+    - alarm.h
+    - track_hist.h         # #22 選中航班的完整航跡歷史
+    - sensors_hub.h        # #24 時鐘/感測器頁:數值登記 + 24h 曲線 + 卡片排版
+    - ctrl_hub.h           # 時鐘頁 CTRL 模式:HA 裝置控制卡片(PLAN_CTRL.md)
+    - alarm_ui.h           # 時鐘頁 ALARM 模式:鬧鐘卡片、strip 設定頁、SCAN(PLAN_ALARM.md)
+    - sweep_fx.h           # 掃描線 CRT 餘暉:漸層扇形 + 飛機被掃到後的長餘暉
+    - sensors_i2c.h        # #24 I2C 本地感測器自動偵測(匯流排 id: sens_i2c,見各板檔)
+    - wifi_cfg.h           # #29 NETWORK 設定頁:游標/焦點、SSID 預填、SAVE 狀態列
+  on_boot:
+    - priority: -100
+      then:
+        - lambda: 'App.set_loop_interval(${loop_ms});'
+        - lambda: |-
+            webpw::boot();
+            webpw::attach(lv_obj_get_parent(id(tab_sys_l)));   // 按住 SYSTEM 分頁 5 秒 = 清除網頁密碼
+            secrets::ha_boot(id(ha_token), id(ha_url).state);   // 設定都還原了,核對 token 綁定的網址
+            // 先把地圖從 maps 分割區載進來,再重建底圖 —— 順序不能反,否則第一張
+            // 底圖會是空的,要等下一次座標/半徑變動才補上。沒有地圖(還沒下載過、
+            // 或分割區是舊表)時陣列是空的,繪製迴圈自然不畫,不需要額外判斷。
+            if (maptiles::load_from_partition()) {
+              // 已經有地圖就把節流 key 補起來 —— maps_key 是 RAM global、開機歸零,
+              // 不補的話每次重開機都會把同一份圖磚重抓一遍(實機上實際發生過)。
+              // 圖資版次較舊(伺服器上的圖磚改過):照樣顯示,但不補 key,連上網後背景重抓一次
+              // 缺格的存檔(stored_partial)同樣不補 key,連上網後重抓補齊
+              if (maptiles::stored_rev >= maptiles::MAPS_REV && !maptiles::stored_partial) {
+                char k[48];
+                snprintf(k, sizeof(k), "%.1f,%.1f,L%d", maptiles::stored_lat,
+                         maptiles::stored_lon, (int) maptiles::stored_level);
+                id(maps_key) = k;
+              }
+            }
+            // 回波透明度(#23):在重建底圖前交給合成程式
+            id(echo_opa) = std::max(20, std::min(100, id(echo_opa)));
+            radar_bg::g_echo_opa = (uint8_t) id(echo_opa);
+            // 開機重建底圖(map_on/echo_on 已自 NVS 還原),同時蓋掉 PSRAM 未初始化雜訊
+            // 下拉選單:字型無 FontAwesome 箭頭字形(U+F078),移除符號免警告
+            LvDropdownType *dds[3] = { id(tz_dd), id(src_dd), id(unit_dd) };
+            for (auto *d : dds) lv_dropdown_set_symbol(d->obj, nullptr);
+            // 還原時區:NVS 的 index → POSIX TZ 執行期套用,並把下拉同步到該項
+            // AUTO 先用上次存下的結果,開機後第一次天氣更新再校正
+            radar_bg::g_tz_auto = id(tz_auto);
+            compat::set_timezone(radar_bg::tz_posix(id(tz_sel)));
+            lv_dropdown_set_selected(id(tz_dd)->obj, id(tz_sel));
+            id(tz_select).publish_state((size_t) id(tz_sel));   // 網頁的 Timezone 也同步
+            // #18 預設地點:NVS → 面板下拉/清單字串。網頁 select 的選項固定 "1".."6"
+            // (網頁/HA 只在連線時抓一次選項,執行期改名會讓舊選項送不進來)
+            preset::load();
+            preset::g_ready = true;
+            id(preset_sync).execute();
+            // #24 時鐘頁:NVS 的格數/各格指定 → 執行期陣列 + 網頁下拉,並建立卡片
+            {
+              int P[6] = { id(shub_p0), id(shub_p1), id(shub_p2), id(shub_p3), id(shub_p4), id(shub_p5) };
+              select::Select *SS[6] = { id(shub_slot0_sel), id(shub_slot1_sel), id(shub_slot2_sel),
+                                        id(shub_slot3_sel), id(shub_slot4_sel), id(shub_slot5_sel) };
+              id(shub_pin).assign(6, 0);
+              for (int i = 0; i < 6; i++) {
+                if (P[i] < 0 || P[i] > shub::KEY_N) P[i] = 0;   // KEY_N=11 是 OUTDOOR PRES;寫死 10 會讓它每次開機被歸回 AUTO(#23)
+                id(shub_pin)[i] = P[i];
+                SS[i]->publish_state((size_t) P[i]);
+              }
+              static const int M[6] = {0, 1, 2, 3, 4, 6};
+              int mi = 0;
+              for (int i = 0; i < 6; i++) if (M[i] == id(shub_mode)) mi = i;
+              id(shub_mode) = M[mi];
+              id(shub_grid_sel)->publish_state((size_t) mi);
+              shub::build(id(clock_page)->obj, ${disp_w}, ${disp_h},
+                          lv_obj_get_style_text_font(id(cp_namefont_l), LV_PART_MAIN),
+                          lv_obj_get_style_text_font(id(cp_valfont_l), LV_PART_MAIN),
+                          lv_obj_get_style_text_font(id(cp_tinyfont_l), LV_PART_MAIN),
+                          lv_obj_get_style_text_font(id(wifi_icon), LV_PART_MAIN));   // Montserrat:齒輪符號
+              // 時鐘頁頂端(時間/日期/分隔線)也由 C++ 排,一般/大時鐘兩種模式共用
+              shub::clock_init((lv_obj_t *) id(cp_time_l), (lv_obj_t *) id(cp_date_l), id(cp_sep)->obj,
+                               lv_obj_get_style_text_font(id(cp_time_l), LV_PART_MAIN),
+                               lv_obj_get_style_text_font(id(cp_xlfont_l), LV_PART_MAIN));
+              shub::set_big(id(shub_big));
+              id(shub_big_sw).publish_state(id(shub_big));
+              // 卡片區 SENSOR / CTRL:按鈕或滑動 → 走 select 的 set_action(寫 NVS、同步網頁、重排)
+              ctrl::build(lv_obj_get_style_text_font(id(cp_valfont_l), LV_PART_MAIN),
+                          lv_obj_get_style_text_font(id(cp_midfont_l), LV_PART_MAIN),
+                          lv_obj_get_style_text_font(id(cp_tinyfont_l), LV_PART_MAIN),
+                          lv_obj_get_style_text_font(id(wifi_icon), LV_PART_MAIN));
+              ctrl::set_ha(!secrets::ha_token.empty());
+              // 選單挑好(或移除)→ 寫網頁的 Control N(存 NVS);on_value 再交回 ctrl::set_ent
+              ctrl::g_on_pick = [](int slot, const std::string &eid) {
+                text::Text *T[6] = { id(ctl_ent0), id(ctl_ent1), id(ctl_ent2), id(ctl_ent3), id(ctl_ent4), id(ctl_ent5) };
+                if (slot < 0 || slot >= 6) return;
+                auto call = T[slot]->make_call();
+                call.set_value(eid);
+                call.perform();
+              };
+              ctrl::g_on_list_req = []() {
+                std::string url = id(ha_url).state;
+                if (url.empty()) url = "http://homeassistant.local:8123";
+                radar_bg::request_ctl_list(url, secrets::ha_token);
+              };
+              ctrl::g_on_poll = []() { id(ctl_poll).execute(); };
+              // 操作:排進控制通道(兩條並行,radar_bg::ctl_queue);佇列滿回 false,ctrl::tick() 下一輪重送
+              ctrl::g_send = [](int src, const std::string &path, const std::string &body) -> bool {
+                if (secrets::ha_token.empty() || !wifi::global_wifi_component->is_connected()) return false;
+                std::string url = id(ha_url).state;
+                if (url.empty()) url = "http://homeassistant.local:8123";
+                return radar_bg::request_ctl_call(url, secrets::ha_token, path, body, src);
+              };
+              ctrl::g_started = [](int src) -> uint32_t {
+                const int s = src / 1000;
+                if (s < 0 || s >= radar_bg::CTL_SLOTS || radar_bg::g_ctl_run_src[s] != src) return 0;
+                return (uint32_t) radar_bg::g_ctl_run_ms[s];
+              };
+              {
+                text::Text *T[6] = { id(ctl_ent0), id(ctl_ent1), id(ctl_ent2), id(ctl_ent3), id(ctl_ent4), id(ctl_ent5) };
+                for (int i = 0; i < 6; i++) ctrl::set_ent(i, T[i]->state);
+              }
+              // 鬧鐘列表 / 設定頁 / SCAN(alarm_ui.h):每組設定存在 alarm_ui 的表,網路請求丟背景 task。
+              // 讀不到表 = 第一次用新格式 → 把舊版 4 組(al0..al3 + Alarm N Speaker)搬進來
+              if (!alarmui::load()) {
+                const uint32_t A[4] = { id(al0), id(al1), id(al2), id(al3) };
+                const std::string P[4] = { id(al_spk0).state, id(al_spk1).state, id(al_spk2).state, id(al_spk3).state };
+                alarmui::migrate(A, P, 4);
+              }
+              alarmui::build(lv_obj_get_style_text_font(id(cp_time_l), LV_PART_MAIN),
+                             lv_obj_get_style_text_font(id(cp_midfont_l), LV_PART_MAIN),
+                             lv_obj_get_style_text_font(id(st0_a), LV_PART_MAIN),   // font_mono
+                             lv_obj_get_style_text_font(id(cp_tinyfont_l), LV_PART_MAIN),
+                             lv_obj_get_style_text_font(id(wifi_icon), LV_PART_MAIN));
+              alarmui::g_on_def_spk = [](const std::string &v) {
+                auto call = id(alarm_speaker).make_call();
+                call.set_value(v);
+                call.perform();
+              };
+              alarmui::g_on_engine = [](const std::string &v) {
+                auto call = id(tts_engine).make_call();
+                call.set_value(v);
+                call.perform();
+              };
+              alarmui::g_req_spk = []() {
+                std::string url = id(ha_url).state;
+                if (url.empty()) url = "http://homeassistant.local:8123";
+                radar_bg::request_speakers(url, secrets::ha_token);
+              };
+              alarmui::g_req_tts = []() {
+                std::string url = id(ha_url).state;
+                if (url.empty()) url = "http://homeassistant.local:8123";
+                radar_bg::request_tts_list(url, secrets::ha_token);
+              };
+              alarmui::g_req_browse = [](const std::string &spk, const std::string &cid, const std::string &ctype) {
+                std::string url = id(ha_url).state;
+                if (url.empty()) url = "http://homeassistant.local:8123";
+                radar_bg::request_browse(url, secrets::ha_token, spk, cid, ctype);
+              };
+              alarmui::g_test = [](int i, bool start) {
+                if (start) id(alarm_arm).execute(i, true);
+                else id(hush_alarm).execute();
+              };
+              id(alarm_sync).execute();
+              // 卡片區 SENSOR / CTRL / ALARM:按鈕或滑動 → 走 select 的 set_action(寫 NVS、同步網頁、重排)
+              shub::g_on_mode = [](int m) {
+                auto call = id(shub_ctrl_sel).make_call();
+                call.set_index((size_t) m);
+                call.perform();
+              };
+              if (id(shub_ctrl) >= shub::M_N) id(shub_ctrl) = shub::M_SENSOR;
+              shub::set_mode(id(shub_ctrl));
+              id(shub_ctrl_sel)->publish_state((size_t) id(shub_ctrl));
+              // 卡片齒輪選單選定 → 走該格 select 的 set_action(寫 NVS、同步網頁、重排)
+              shub::g_on_pick = [](int slot, int val) {
+                select::Select *SS[6] = { id(shub_slot0_sel), id(shub_slot1_sel), id(shub_slot2_sel),
+                                          id(shub_slot3_sel), id(shub_slot4_sel), id(shub_slot5_sel) };
+                if (slot < 0 || slot >= 6) return;
+                auto call = SS[slot]->make_call();
+                call.set_index((size_t) val);
+                call.perform();
+              };
+              // HA SENSORS:發清單請求
+              shub::g_ha_enabled = !secrets::ha_token.empty();
+              shub::g_on_ha_list_req = []() {
+                std::string url = id(ha_url).state;
+                if (url.empty()) url = "http://homeassistant.local:8123";
+                radar_bg::request_ha_list(url, secrets::ha_token);
+              };
+              // 挑好 HA 實體 → 放進 HA 1~4(同一實體沿用;該格原本就是 HA k 就換掉它;
+              // 否則找空位,再不然找沒有任何格指定的)→ 該格指定成它 → 立刻抓值
+              shub::g_on_ha_pick = [](int slot, const shub::HaEnt &e) {
+                text::Text *T[4] = { id(ha_sens0), id(ha_sens1), id(ha_sens2), id(ha_sens3) };
+                auto &pin = id(shub_pin);
+                // 某個 HA k 是否被「別的格」用著(手動指定或 AUTO 正在顯示)
+                auto busy = [&](int i) {
+                  for (int s = 0; s < 6; s++)
+                    if (s != slot && (pin[s] == 1 + shub::HA1 + i || shub::g_slot_key[s] == shub::HA1 + i)) return true;
+                  return false;
+                };
+                int k = -1;
+                for (int i = 0; i < 4 && k < 0; i++) if (T[i]->state == e.id) k = i;   // 同一實體:沿用
+                // 這格原本就是 HA k、且沒有別格共用 → 直接換掉(有共用就不能換,否則另一格跟著變)
+                if (k < 0 && pin[slot] >= 1 + shub::HA1 && pin[slot] <= 1 + shub::HA4 && !busy(pin[slot] - 1 - shub::HA1))
+                  k = pin[slot] - 1 - shub::HA1;
+                for (int i = 0; i < 4 && k < 0; i++) if (T[i]->state.empty()) k = i;
+                for (int i = 0; i < 4 && k < 0; i++) if (!busy(i)) k = i;
+                if (k < 0 && pin[slot] >= 1 + shub::HA1 && pin[slot] <= 1 + shub::HA4) k = pin[slot] - 1 - shub::HA1;
+                if (k < 0) k = 0;
+                if (T[k]->state != e.id) {
+                  auto tc = T[k]->make_call();
+                  tc.set_value(e.id);
+                  tc.perform();   // on_value 會清掉舊資料並觸發抓值
+                  shub::alert_reset(shub::HA1 + k);   // 換了感測器,舊門檻不適用
+                }
+                // 先用清單裡的值顯示,不必等下一輪
+                shub::Key key = (shub::Key) (shub::HA1 + k);
+                shub::describe(key, e.name.c_str(), "HA", e.unit.c_str(), shub::decimals_of(e.state));
+                shub::set(key, strtof(e.state.c_str(), nullptr));
+                shub::g_on_pick(slot, 1 + shub::HA1 + k);
+              };
+            }
+            // 鎖定所有頁面的捲動:避免三指截圖手勢把頁面拖出位移,截到偏移後的內容
+            lv_obj_t *pgs[3] = { id(main_page)->obj, id(config_page)->obj, id(settings_page)->obj };
+            for (auto *p : pgs) lv_obj_clear_flag(p, LV_OBJ_FLAG_SCROLLABLE);
+            radar_rebuild_base((lv_obj_t *) id(base_canvas), id(home_lat).state,
+                               id(home_lon).state, id(radar_range).state,
+                               id(map_on), id(echo_on),
+                               atc_layer_mask(id(atc_on), id(atc_asp_on), id(atc_rwy_on), id(atc_apt_on), id(atc_fix_on)));
+        - delay: 3s
+        - lambda: |-
+            lv_obj_add_state((lv_obj_t *) id(pwr_btn), LV_STATE_CHECKED);
+            lv_obj_set_style_text_color(id(pwr_btn_l), lv_color_hex(0x04180C), 0);
+            if (id(map_on)) {
+              lv_obj_add_state((lv_obj_t *) id(map_btn), LV_STATE_CHECKED);
+              lv_obj_set_style_text_color(id(map_btn_l), lv_color_hex(0x04180C), 0);
+            }
+            if (id(echo_on)) {
+              lv_obj_add_state((lv_obj_t *) id(echo_btn), LV_STATE_CHECKED);
+              lv_obj_set_style_text_color(id(echo_btn_l), lv_color_hex(0x04180C), 0);
+            }
+            if (id(atc_on)) {
+              lv_obj_add_state((lv_obj_t *) id(atc_btn), LV_STATE_CHECKED);
+              lv_obj_set_style_text_color(id(atc_btn_l), lv_color_hex(0x04180C), 0);
+            }
+            // 工具列置頂:map-tiles 裁剪層/後掛物件會蓋住右上角,SYS 易被 PWR 誤觸
+            {
+              lv_obj_t *tb[] = {
+                (lv_obj_t *) id(map_btn), (lv_obj_t *) id(echo_btn),
+                (lv_obj_t *) id(atc_btn), (lv_obj_t *) id(pwr_btn),
+                (lv_obj_t *) id(info_btn),
+              };
+              for (auto *b : tb) {
+                if (!b) continue;
+                lv_obj_move_foreground(b);
+                uint32_t nc = lv_obj_get_child_cnt(b);
+                for (uint32_t i = 0; i < nc; i++)
+                  lv_obj_clear_flag(lv_obj_get_child(b, i), LV_OBJ_FLAG_CLICKABLE);
+              }
+              // 右緣 SYS/PWR 略擴熱區,減輕邊緣觸控偏差(不拉伸全局 calibration)
+              lv_obj_set_ext_click_area((lv_obj_t *) id(info_btn), 12);
+              lv_obj_set_ext_click_area((lv_obj_t *) id(pwr_btn), 8);
+              // ECHO 滑桿軌只有 10px 高,放大熱區(滑桿在 atc_panel 內,離 SYS/ATC 鈕與其他鈕都夠遠)
+              lv_obj_set_ext_click_area((lv_obj_t *) id(echo_opa_slider), 12);
+              // 鬧鐘響鈴覆蓋層再壓在工具列之上(否則響鈴時 MAP…SYS 會蓋住它)
+              lv_obj_move_foreground((lv_obj_t *) id(alarm_overlay));
+            }
+            // ATC 圖層開關按鈕:還原 NVS 儲存的勾選狀態
+            struct { bool on; lv_obj_t *btn, *lbl; } lay[8] = {
+              { id(atc_asp_on), (lv_obj_t *) id(asp_btn), id(asp_btn_l) },
+              { id(atc_rwy_on), (lv_obj_t *) id(rwy_btn), id(rwy_btn_l) },
+              { id(atc_apt_on), (lv_obj_t *) id(apt_btn), id(apt_btn_l) },
+              { id(atc_fix_on), (lv_obj_t *) id(fix_btn), id(fix_btn_l) },
+              { id(atc_route_on), (lv_obj_t *) id(route_btn), id(route_btn_l) },
+              { id(alt_color_on), (lv_obj_t *) id(altc_btn), id(altc_btn_l) },
+              { id(lbl_all_on), (lv_obj_t *) id(lbl_btn), id(lbl_btn_l) },
+              { id(ppi_on), (lv_obj_t *) id(ppi_btn), id(ppi_btn_l) },
+            };
+            for (auto &l : lay) {
+              if (l.on) {
+                lv_obj_add_state(l.btn, LV_STATE_CHECKED);
+                lv_obj_set_style_text_color(l.lbl, lv_color_hex(0x201200), 0);   // amber 反白
+              }
+            }
+            // 回波透明度:還原滑桿位置(數值已在開機第一段交給合成程式)
+            lv_slider_set_value((lv_obj_t *) id(echo_opa_slider), id(echo_opa), LV_ANIM_OFF);
+            if (id(poll_when_off)) {
+              lv_obj_add_state((lv_obj_t *) id(poff_btn), LV_STATE_CHECKED);
+              lv_obj_set_style_text_color(id(poff_btn_l), lv_color_hex(0x04180C), 0);
+            }
+            // SRC / UNIT 下拉:同步到 NVS 還原的值(設定頁未開過也要正確)
+            lv_dropdown_set_selected(id(src_dd)->obj, id(data_src));
+            lv_dropdown_set_selected(id(unit_dd)->obj, id(units_imperial) ? 1 : 0);
+            // CRT 餘暉扇形:緊貼底圖之上;要在 sweep_apply 之前建好,開關狀態才套得上
+            coastfx::create((lv_obj_t *) id(base_canvas));   // 掃描效果:單一物件,緊貼底圖之上
+            altleg::create((lv_obj_t *) id(base_canvas),       // FL COLOR 圖例(雷達右下角)
+                           lv_obj_get_style_text_font(id(cp_tinyfont_l), LV_PART_MAIN));
+            altleg::show(id(alt_color_on));
+            clocksplit::create(id(clock_label));              // 大時鐘拆成 時:分 + :秒
+            #ifdef PERF_SLOW_LOG
+            perf::hook();   // DIAG:開機就接上,不必等打開 SYS 面板
+            #endif
+        - script.execute: atc_panel_sync
+        - script.execute: sweep_apply
+        - script.execute: sweep_per_apply
+        - script.execute: list_apply   # #22:list_on 自 NVS 還原,開機就回到上次的右欄模式
+        # #29 畫面翻轉:各板檔實作(JC8012 依 rot_flip 設 LVGL 旋轉並顯示 FLIP 按鈕;其餘板子是空殼)
+        - script.execute: disp_flip_apply
+        - lambda: |-
+            #if !RADAR_BL_PWM
+            // 背光無 PWM(CH422G 擴充腳,只能開/關)→ 用 LVGL top layer 的全螢幕
+            // 黑色遮罩做「夜間模式」:蓋在所有頁面之上,清掉 CLICKABLE 才不吃觸控。
+            // 注意這不是真的降背光(耗電不變),只降感知亮度。
+            {
+              lv_obj_t *ov = lv_obj_create(lv_layer_top());
+              lv_obj_remove_style_all(ov);
+              lv_obj_set_pos(ov, 0, 0);
+              lv_obj_set_size(ov, SCREEN_W, SCREEN_H);
+              lv_obj_set_style_bg_color(ov, lv_color_hex(0x000000), 0);
+              lv_obj_clear_flag(ov, LV_OBJ_FLAG_CLICKABLE);
+              lv_obj_clear_flag(ov, LV_OBJ_FLAG_SCROLLABLE);
+              int nl = id(night_level);
+              if (nl < 5) nl = 5;
+              if (nl > 100) nl = 100;
+              lv_obj_set_style_bg_opa(ov, (lv_opa_t) ((100 - nl) / 95.0f * 200.0f), 0);
+              id(night_ov) = ov;
+            }
+            #endif
+        - lvgl.slider.update:
+            id: bl_slider
+            value: !lambda |-
+              #if RADAR_BL_PWM
+              // 真 PWM 背光:同步滑桿到 NVS 還原的背光亮度
+              return id(backlight).current_values.get_brightness() * 100.0f;
+              #else
+              // 夜間模式:同步滑桿到 NVS 還原的暗化等級
+              return (float) id(night_level);
+              #endif
+
+logger:
+  level: INFO
+
+wifi:
+  # 關掉 modem sleep(ESPHome 預設 LIGHT):省電模式下單包 UDP(DNS 查詢)在
+  # 部分路由器上會間歇性全部逾時,數十秒後自癒,並與 RGB 面板閃爍同時出現
+  # (issue #7 追蹤,2026-08-24)。本裝置持續插電,省電沒有意義。
+  power_save_mode: none
+  ap:
+    ssid: "Radar-Setup"
+    password: "12345678"
+
+captive_portal:
+
+# 自訂分割表:為下載式地圖切出 `maps` 分割區(見 partitions.csv 與 PLAN_MAPTILES.md)。
+# 放在 core 而不是各 board —— 這與板子無關,四塊 S3 板一致。
+esp32:
+  partitions: partitions.csv
+
+web_server:
+  port: 80
+  # 網頁密碼由使用者在板子的網頁上設(Web Password,見 web_pw.h);沒設就不用登入。
+  # 這裡的值只是佔位:ESPHome 要在編譯時看到 auth 才會把登入檢查編進去。自己在 YAML 改成別的帳密也可以
+  auth:
+    username: admin
+    password: "set-on-the-board"
+
+api:
+  reboot_timeout: 0s
+  # 沒有 encryption: 的裝置,新版 Home Assistant 的 ESPHome 整合會拒絕加入
+  # (issue #7)。**不要**填 key: —— 留空由裝置自己產生、HA 加入時協商,
+  # 這樣預編韌體裡不含任何金鑰,每台機器的金鑰也各不相同。
+  # (作法出自 ESPHome 維護者 jesserockz 的回覆。)
+  encryption:
+
+ota:
+  - platform: esphome
+
+time:
+  - platform: sntp
+    id: rtc_time
+    timezone: Asia/Taipei
+    on_time:
+      - seconds: '*'          # 每秒更新時鐘(LVGL 只重繪時鐘那塊區域)
+        then:
+          - lambda: |-
+              // 時:分 與 :秒 分開(sweep_fx.h 的 clocksplit),每秒只重畫秒數那一小塊
+              auto t = id(rtc_time).now();
+              clocksplit::set(t.strftime("%H:%M").c_str(), t.strftime(":%S").c_str());
+          - lvgl.label.update:      # #22 列表模式的小時鐘(藏著時更新也只是改字串)
+              id: list_clock_l
+              text: !lambda 'return id(rtc_time).now().strftime("%H:%M:%S");'
+          - lambda: |-
+              // #24 時鐘頁:只在顯示中更新
+              if (lv_scr_act() != id(clock_page)->obj) return;
+              auto t = id(rtc_time).now();
+              lv_label_set_text(id(cp_time_l), t.strftime("%H:%M:%S").c_str());
+              shub::set_text(id(cp_date_l), shub::date_str(t).c_str());
+              // 鬧鐘卡片:網頁 / HA 改的設定、NEXT 倒數、SCAN 重試
+              id(alarm_sync).execute();
+              if (t.is_valid()) alarmui::tick(alarmpk::iso_today(t.day_of_week), t.hour, t.minute);
+      - seconds: 0           # 每分鐘檢查鬧鐘
+        then:
+          - lambda: |-
+              auto t = id(rtc_time).now();
+              if (!t.is_valid()) return;
+              const int iso = alarmpk::iso_today(t.day_of_week);
+              bool busy = id(alarm_ringing);   // 已經在響:同一時間到點的其他組就併在這一次
+              for (int i = 0; i < alarmui::g_n; i++) {
+                if (!alarmpk::due(alarmui::g_cfg[i].a, t.hour, t.minute, iso)) continue;
+                if (!busy) id(alarm_arm).execute(i, false);   // 解析該組的喇叭與聲音,再開始響
+                busy = true;
+                // 只響一次的那組:時間到了就關掉,併在別組一起響的也算,不然明天會再響一次
+                //(貪睡重響照常,用的是響鈴當下解析好的內容)
+                if (alarmpk::once(alarmui::g_cfg[i].a))
+                  alarmui::commit_alarm(i, alarmpk::set_en(alarmui::g_cfg[i].a, false), true);
+              }
+
+# ---- 可在網頁(http://flight-radar.local)或 HA 填寫的設定 ----
+# 全部存 NVS,斷電保留,改了不用重編韌體
+text:
+  - platform: template
+    name: Location Preset Name   # #18 改「目前選中那組」的名稱;清空 = 刪除該組
+    id: preset_name
+    mode: text
+    max_length: 15
+    entity_category: config
+    set_action:
+      - lambda: |-
+          int i = preset::match(id(home_lat).state, id(home_lon).state, id(radar_range).state);
+          if (i >= 0) preset::rename(i, x);
+      - script.execute: preset_sync
+  - platform: template
+    name: OpenSky Client ID
+    id: opensky_client_id
+    mode: text
+    optimistic: true
+    restore_value: true
+    entity_category: config
+  - platform: template
+    name: OpenSky Client Secret
+    id: opensky_client_secret
+    mode: password
+    optimistic: true
+    restore_value: true
+    entity_category: config
+    on_value:
+      - lambda: 'secrets::take(id(opensky_client_secret), secrets::os_secret);'   # 網頁與 HA 只看得到 ********
+  - platform: template
+    name: Web Password          # 選用:設了之後網頁、無線更新、截圖都要登入(帳號 admin);清空 = 不用密碼
+    id: web_password
+    mode: password
+    max_length: 72              # 密碼 64 字 + 貼在 ******** 後面的情況
+    optimistic: true
+    restore_value: true
+    entity_category: config
+    on_value:
+      - lambda: 'webpw::take(id(web_password));'
+  - platform: template
+    name: HA URL                # HA 位址;空值=http://homeassistant.local:8123,不通請填 IP
+    id: ha_url
+    mode: text
+    optimistic: true
+    restore_value: true
+    entity_category: config
+    on_value:                   # 換了網址就先停用 token,重新貼上才綁到新網址(radar_fetch.h 的 secrets)
+      - lambda: 'secrets::ha_gate(id(ha_token), x);'
+  - platform: template
+    name: HA Sensor 1            # #24 時鐘頁 HA 1 的 entity_id(也可在卡片齒輪 → HA SENSORS 挑)
+    id: ha_sens0
+    mode: text
+    optimistic: true
+    restore_value: true
+    entity_category: config
+    on_value:
+      - lambda: |-
+          // 換了實體:清掉舊名稱/數值/曲線點,等下一次抓值
+          shub::Reading &r = shub::g_rd[shub::HA1 + 0];
+          shub::init();
+          r.registered = false;
+          r.value = NAN;
+          snprintf(r.name, sizeof(r.name), "HA 1");
+          if (r.hist) for (int i = 0; i < shub::HIST_N; i++) r.hist[i] = NAN; r.count = 0;
+      - script.execute: shub_ha_poll
+  - platform: template
+    name: HA Sensor 2            # #24 時鐘頁 HA 2 的 entity_id(也可在卡片齒輪 → HA SENSORS 挑)
+    id: ha_sens1
+    mode: text
+    optimistic: true
+    restore_value: true
+    entity_category: config
+    on_value:
+      - lambda: |-
+          // 換了實體:清掉舊名稱/數值/曲線點,等下一次抓值
+          shub::Reading &r = shub::g_rd[shub::HA1 + 1];
+          shub::init();
+          r.registered = false;
+          r.value = NAN;
+          snprintf(r.name, sizeof(r.name), "HA 2");
+          if (r.hist) for (int i = 0; i < shub::HIST_N; i++) r.hist[i] = NAN; r.count = 0;
+      - script.execute: shub_ha_poll
+  - platform: template
+    name: HA Sensor 3            # #24 時鐘頁 HA 3 的 entity_id(也可在卡片齒輪 → HA SENSORS 挑)
+    id: ha_sens2
+    mode: text
+    optimistic: true
+    restore_value: true
+    entity_category: config
+    on_value:
+      - lambda: |-
+          // 換了實體:清掉舊名稱/數值/曲線點,等下一次抓值
+          shub::Reading &r = shub::g_rd[shub::HA1 + 2];
+          shub::init();
+          r.registered = false;
+          r.value = NAN;
+          snprintf(r.name, sizeof(r.name), "HA 3");
+          if (r.hist) for (int i = 0; i < shub::HIST_N; i++) r.hist[i] = NAN; r.count = 0;
+      - script.execute: shub_ha_poll
+  - platform: template
+    name: HA Sensor 4            # #24 時鐘頁 HA 4 的 entity_id(也可在卡片齒輪 → HA SENSORS 挑)
+    id: ha_sens3
+    mode: text
+    optimistic: true
+    restore_value: true
+    entity_category: config
+    on_value:
+      - lambda: |-
+          // 換了實體:清掉舊名稱/數值/曲線點,等下一次抓值
+          shub::Reading &r = shub::g_rd[shub::HA1 + 3];
+          shub::init();
+          r.registered = false;
+          r.value = NAN;
+          snprintf(r.name, sizeof(r.name), "HA 4");
+          if (r.hist) for (int i = 0; i < shub::HIST_N; i++) r.hist[i] = NAN; r.count = 0;
+      - script.execute: shub_ha_poll
+  - platform: template
+    name: Control 1               # 時鐘頁 CTRL 第 1 格的 entity_id(light/cover/climate/fan/switch/script/automation;可加「|短名稱」;也可在卡片上挑)
+    id: ctl_ent0
+    mode: text
+    optimistic: true
+    restore_value: true
+    entity_category: config
+    on_value:
+      - lambda: 'ctrl::set_ent(0, x);'
+      - script.execute: ctl_poll
+  - platform: template
+    name: Control 2               # 時鐘頁 CTRL 第 2 格的 entity_id(light/cover/climate/fan/switch/script/automation;可加「|短名稱」;也可在卡片上挑)
+    id: ctl_ent1
+    mode: text
+    optimistic: true
+    restore_value: true
+    entity_category: config
+    on_value:
+      - lambda: 'ctrl::set_ent(1, x);'
+      - script.execute: ctl_poll
+  - platform: template
+    name: Control 3               # 時鐘頁 CTRL 第 3 格的 entity_id(light/cover/climate/fan/switch/script/automation;可加「|短名稱」;也可在卡片上挑)
+    id: ctl_ent2
+    mode: text
+    optimistic: true
+    restore_value: true
+    entity_category: config
+    on_value:
+      - lambda: 'ctrl::set_ent(2, x);'
+      - script.execute: ctl_poll
+  - platform: template
+    name: Control 4               # 時鐘頁 CTRL 第 4 格的 entity_id(light/cover/climate/fan/switch/script/automation;可加「|短名稱」;也可在卡片上挑)
+    id: ctl_ent3
+    mode: text
+    optimistic: true
+    restore_value: true
+    entity_category: config
+    on_value:
+      - lambda: 'ctrl::set_ent(3, x);'
+      - script.execute: ctl_poll
+  - platform: template
+    name: Control 5               # 時鐘頁 CTRL 第 5 格的 entity_id(light/cover/climate/fan/switch/script/automation;可加「|短名稱」;也可在卡片上挑)
+    id: ctl_ent4
+    mode: text
+    optimistic: true
+    restore_value: true
+    entity_category: config
+    on_value:
+      - lambda: 'ctrl::set_ent(4, x);'
+      - script.execute: ctl_poll
+  - platform: template
+    name: Control 6               # 時鐘頁 CTRL 第 6 格的 entity_id(light/cover/climate/fan/switch/script/automation;可加「|短名稱」;也可在卡片上挑)
+    id: ctl_ent5
+    mode: text
+    optimistic: true
+    restore_value: true
+    entity_category: config
+    on_value:
+      - lambda: 'ctrl::set_ent(5, x);'
+      - script.execute: ctl_poll
+  - platform: template
+    name: HA Token              # HA 長期存取權杖(個人資料頁→安全性),供喇叭掃描用
+    id: ha_token
+    mode: password
+    optimistic: true
+    restore_value: true
+    entity_category: config
+    on_value:
+      - lambda: 'secrets::ha_take(id(ha_token), id(ha_url).state);'   # 網頁與 HA 只看得到 ********
+  - platform: template
+    name: Alarm Speaker         # 預設喇叭(media_player 實體);各組鬧鐘未指定時用它
+    id: alarm_speaker
+    mode: text
+    optimistic: true
+    restore_value: true
+    entity_category: config
+  - platform: template
+    name: Alarm 1 Speaker       # 舊版(4 組)的專屬喇叭:只在第一次開機搬進 alarm_ui.h 的表,之後不再使用
+    id: al_spk0
+    internal: true
+    mode: text
+    optimistic: true
+    restore_value: true
+  - platform: template
+    name: Alarm 2 Speaker
+    id: al_spk1
+    internal: true
+    mode: text
+    optimistic: true
+    restore_value: true
+  - platform: template
+    name: Alarm 3 Speaker
+    id: al_spk2
+    internal: true
+    mode: text
+    optimistic: true
+    restore_value: true
+  - platform: template
+    name: Alarm 4 Speaker
+    id: al_spk3
+    internal: true
+    mode: text
+    optimistic: true
+    restore_value: true
+  - platform: template
+    name: Alarm Sound URL       # 鬧鈴音檔 URL(mp3),留空則只發 media_player 動作(聲音選 DEFAULT 的鬧鐘用)
+    id: alarm_media
+    mode: text
+    optimistic: true
+    restore_value: true
+    entity_category: config
+  - platform: template
+    name: TTS Engine            # 鬧鐘 VOICE 用的 tts 實體(如 tts.home_assistant_cloud;鬧鐘頁可掃描挑選)
+    id: tts_engine
+    mode: text
+    optimistic: true
+    restore_value: true
+    entity_category: config
+  - platform: template
+    name: TTS Language          # 交給 tts.speak 的語言(如 zh-TW);zh 開頭用中文播報,留空 = 引擎預設、英文播報
+    id: tts_lang
+    mode: text
+    optimistic: true
+    restore_value: true
+    entity_category: config
+
+number:
+  - platform: template
+    name: Home Latitude
+    id: home_lat
+    min_value: -90
+    max_value: 90
+    step: 0.0001
+    initial_value: ${default_lat}      # 預設座標,請在網頁/HA 或入口檔 substitutions 更改
+    mode: box
+    optimistic: true
+    restore_value: true
+    entity_category: config
+    on_value:
+      - script.execute: preset_sync
+      - lambda: |-
+          if (millis() < 5000) return;
+          // 舊回波的比例/位置已不對,底圖先不疊回波;新圖磚下載完成再重建
+          radar_rebuild_base((lv_obj_t *) id(base_canvas), id(home_lat).state,
+                             id(home_lon).state, id(radar_range).state,
+                             id(map_on), false,
+                             atc_layer_mask(id(atc_on), id(atc_asp_on), id(atc_rwy_on), id(atc_apt_on), id(atc_fix_on)));
+          if (id(echo_on)) id(echo_refresh).execute();
+          id(wx_last_ms) = 0;   // 座標變了,下一秒重抓天氣
+  - platform: template
+    name: Home Longitude
+    id: home_lon
+    min_value: -180
+    max_value: 180
+    step: 0.0001
+    initial_value: ${default_lon}
+    mode: box
+    optimistic: true
+    restore_value: true
+    entity_category: config
+    on_value:
+      - script.execute: preset_sync
+      - lambda: |-
+          if (millis() < 5000) return;
+          // 舊回波的比例/位置已不對,底圖先不疊回波;新圖磚下載完成再重建
+          radar_rebuild_base((lv_obj_t *) id(base_canvas), id(home_lat).state,
+                             id(home_lon).state, id(radar_range).state,
+                             id(map_on), false,
+                             atc_layer_mask(id(atc_on), id(atc_asp_on), id(atc_rwy_on), id(atc_apt_on), id(atc_fix_on)));
+          if (id(echo_on)) id(echo_refresh).execute();
+          id(wx_last_ms) = 0;   // 座標變了,下一秒重抓天氣
+  - platform: template
+    name: Radar Range
+    id: radar_range
+    min_value: 10
+    max_value: 500
+    step: 5
+    initial_value: ${default_range_km}           # 掃描半徑(km)
+    unit_of_measurement: km
+    mode: box
+    optimistic: true
+    restore_value: true
+    entity_category: config
+    on_value:
+      - script.execute: preset_sync
+      - lambda: |-
+          if (millis() < 5000) return;
+          // 舊回波的比例/位置已不對,底圖先不疊回波;新圖磚下載完成再重建
+          radar_rebuild_base((lv_obj_t *) id(base_canvas), id(home_lat).state,
+                             id(home_lon).state, id(radar_range).state,
+                             id(map_on), false,
+                             atc_layer_mask(id(atc_on), id(atc_asp_on), id(atc_rwy_on), id(atc_apt_on), id(atc_fix_on)));
+          if (id(echo_on)) id(echo_refresh).execute();
+  - platform: template
+    name: Poll Interval
+    id: poll_interval
+    min_value: 10
+    max_value: 300
+    step: 5
+    initial_value: 30           # 抓取間隔(秒);30s=2880次/天(額度4000)
+    unit_of_measurement: s
+    mode: box
+    optimistic: true
+    restore_value: true
+    entity_category: config
+  - platform: template
+    name: Poll Interval Alt
+    id: poll_interval_alt
+    min_value: 5
+    max_value: 300
+    step: 5
+    initial_value: 15           # 單源免費 API 間隔;MERGE 另外夾到 >=45s
+    unit_of_measurement: s
+    mode: box
+    optimistic: true
+    restore_value: true
+    entity_category: config
+
+# ---- 航班資料抓取(OpenSky OAuth2)----
+# ---- 時區(網頁版):與設定頁(LOCATION)的 TIMEZONE 下拉是同一個設定 ----
+# 真正存 NVS 的是 tz_sel(globals),這裡只是它在網頁/HA 的鏡像,所以不設
+# restore_value。選項文字與 ui/ 的 tz_dd options 逐字相同、index 對齊
+# radar_bg::tz_posix()。螢幕那邊改了會在 tz_dd 的 on_value 回推 publish_state。
+# (#17:使用者從網頁找不到時區設定,時鐘一直停在預設的台北時間)
+select:
+  - platform: template
+    name: Location Preset        # 選項固定編號,名稱見 Location Presets
+    id: preset_sel
+    options: ["-", "1", "2", "3", "4", "5", "6"]
+    set_action:
+      - lambda: |-
+          auto i = id(preset_sel).index_of(x);
+          if (!i.has_value() || *i == 0 || !preset::used((int) *i - 1)) return;
+          int k = (int) *i - 1;
+          auto a = id(home_lat).make_call(); a.set_value(preset::g_t.lat[k]); a.perform();
+          auto b = id(home_lon).make_call(); b.set_value(preset::g_t.lon[k]); b.perform();
+          auto c = id(radar_range).make_call(); c.set_value(preset::g_t.rng[k]); c.perform();
+      - script.execute: preset_sync
+  - platform: template
+    name: Save Location As       # 把目前座標/半徑存進第 N 組(自動命名;該組已有名稱就保留)
+    id: preset_save_sel
+    entity_category: config
+    options: ["-", "1", "2", "3", "4", "5", "6"]
+    set_action:
+      - lambda: |-
+          auto i = id(preset_save_sel).index_of(x);
+          if (i.has_value() && *i > 0)
+            preset::put((int) *i - 1, id(home_lat).state, id(home_lon).state, id(radar_range).state);
+          id(preset_save_sel).publish_state((size_t) 0);
+      - script.execute: preset_sync
+  - platform: template
+    name: Timezone
+    id: tz_select
+    entity_category: config
+    options:
+      - "TAIPEI (UTC+8)"
+      - "TOKYO (UTC+9)"
+      - "SHANGHAI (UTC+8)"
+      - "HONG KONG (UTC+8)"
+      - "SEOUL (UTC+9)"
+      - "BANGKOK (UTC+7)"
+      - "LONDON (UTC+0)"
+      - "PARIS (UTC+1)"
+      - "BERLIN (UTC+1)"
+      - "NEW YORK (UTC-5)"
+      - "LOS ANGELES (UTC-8)"
+      - "UTC"
+      - "CHICAGO (UTC-6)"
+      - "DENVER (UTC-7)"
+      - "PHOENIX (UTC-7)"
+      - "AUTO (BY LOCATION)"
+    set_action:
+      - lambda: |-
+          auto i = id(tz_select).index_of(x);
+          if (!i.has_value()) return;
+          id(tz_sel) = (int) *i;
+          compat::set_timezone(radar_bg::tz_posix(id(tz_sel)));
+          lv_dropdown_set_selected(id(tz_dd)->obj, id(tz_sel));
+          id(tz_select).publish_state(*i);
+
+  # 掃描線轉一圈的時間:機場近場 ASR 約 4.8 秒、航路 ARSR 約 12 秒(預設);設定頁的按鈕也走這裡
+  - platform: template
+    name: Sweep Period
+    id: sweep_per_sel
+    entity_category: config
+    options: ["4.8 s (ASR)", "6 s", "12 s (ARSR)"]
+    set_action:
+      - lambda: |-
+          auto i = id(sweep_per_sel).index_of(x);
+          if (!i.has_value()) return;
+          id(sweep_per) = (int) *i;
+      - script.execute: sweep_per_apply
+  # 網頁 / Home Assistant 切換雷達頁與時鐘頁(Discussion #18);在螢幕上切換時每秒同步回來
+  - platform: template
+    name: Screen
+    id: screen_sel
+    options: ["RADAR", "CLOCK"]
+    set_action:
+      - if:
+          condition:
+            lambda: 'return x == "CLOCK";'
+          then:
+            - lvgl.page.show: clock_page
+            - lambda: |-
+                // 跟點時鐘進來一樣:當下就排版 + 填值,不等下一次 5 秒刷新
+                auto t = id(rtc_time).now();
+                lv_label_set_text(id(cp_time_l), t.strftime("%H:%M:%S").c_str());
+                shub::set_text(id(cp_date_l), shub::date_str(t).c_str());
+                shub::layout(id(shub_mode), id(shub_pin).data());
+                shub::refresh(id(units_imperial));
+            - script.execute: shub_refresh
+          else:
+            - lvgl.page.show: main_page
+      - lambda: 'id(screen_sel).publish_state(x);'
+  # 時鐘頁卡片區:SENSOR(感測器曲線)/ CTRL(HA 裝置控制)/ ALARM(鬧鐘);畫面上的按鈕與左右滑動也走這裡
+  - platform: template
+    name: Clock Cards
+    id: shub_ctrl_sel
+    entity_category: config
+    options: ["SENSOR", "CTRL", "ALARM"]
+    set_action:
+      - lambda: |-
+          auto i = id(shub_ctrl_sel).index_of(x);
+          if (!i.has_value()) return;
+          id(shub_ctrl) = (uint8_t) *i;
+          shub::set_mode(id(shub_ctrl));
+          id(shub_ctrl_sel).publish_state(x);
+          id(shub_refresh).execute();
+  # #24 時鐘頁:格數與各格內容(預設 AUTO;手動指定的格沒資料時顯示 --)
+  - platform: template
+    name: Sensor Grid
+    id: shub_grid_sel
+    entity_category: config
+    options: ["AUTO", "1", "2", "3", "4", "6"]
+    set_action:
+      - lambda: |-
+          static const int M[6] = {0, 1, 2, 3, 4, 6};
+          auto i = id(shub_grid_sel).index_of(x);
+          if (!i.has_value()) return;
+          id(shub_mode) = M[*i];
+          id(shub_grid_sel).publish_state(x);
+          id(shub_refresh).execute();
+  - platform: template
+    name: Sensor Slot 1
+    id: shub_slot0_sel
+    entity_category: config
+    options: ["AUTO", "OUTDOOR TEMP", "OUTDOOR HUM", "INDOOR TEMP", "INDOOR HUM", "PRESSURE", "CO2", "HA 1", "HA 2", "HA 3", "HA 4", "OUTDOOR PRES"]
+    set_action:
+      - lambda: |-
+          auto i = id(shub_slot0_sel).index_of(x);
+          if (!i.has_value()) return;
+          id(shub_p0) = (int) *i;
+          id(shub_pin)[0] = (int) *i;
+          id(shub_slot0_sel).publish_state(x);
+          id(shub_refresh).execute();
+  - platform: template
+    name: Sensor Slot 2
+    id: shub_slot1_sel
+    entity_category: config
+    options: ["AUTO", "OUTDOOR TEMP", "OUTDOOR HUM", "INDOOR TEMP", "INDOOR HUM", "PRESSURE", "CO2", "HA 1", "HA 2", "HA 3", "HA 4", "OUTDOOR PRES"]
+    set_action:
+      - lambda: |-
+          auto i = id(shub_slot1_sel).index_of(x);
+          if (!i.has_value()) return;
+          id(shub_p1) = (int) *i;
+          id(shub_pin)[1] = (int) *i;
+          id(shub_slot1_sel).publish_state(x);
+          id(shub_refresh).execute();
+  - platform: template
+    name: Sensor Slot 3
+    id: shub_slot2_sel
+    entity_category: config
+    options: ["AUTO", "OUTDOOR TEMP", "OUTDOOR HUM", "INDOOR TEMP", "INDOOR HUM", "PRESSURE", "CO2", "HA 1", "HA 2", "HA 3", "HA 4", "OUTDOOR PRES"]
+    set_action:
+      - lambda: |-
+          auto i = id(shub_slot2_sel).index_of(x);
+          if (!i.has_value()) return;
+          id(shub_p2) = (int) *i;
+          id(shub_pin)[2] = (int) *i;
+          id(shub_slot2_sel).publish_state(x);
+          id(shub_refresh).execute();
+  - platform: template
+    name: Sensor Slot 4
+    id: shub_slot3_sel
+    entity_category: config
+    options: ["AUTO", "OUTDOOR TEMP", "OUTDOOR HUM", "INDOOR TEMP", "INDOOR HUM", "PRESSURE", "CO2", "HA 1", "HA 2", "HA 3", "HA 4", "OUTDOOR PRES"]
+    set_action:
+      - lambda: |-
+          auto i = id(shub_slot3_sel).index_of(x);
+          if (!i.has_value()) return;
+          id(shub_p3) = (int) *i;
+          id(shub_pin)[3] = (int) *i;
+          id(shub_slot3_sel).publish_state(x);
+          id(shub_refresh).execute();
+  - platform: template
+    name: Sensor Slot 5
+    id: shub_slot4_sel
+    entity_category: config
+    options: ["AUTO", "OUTDOOR TEMP", "OUTDOOR HUM", "INDOOR TEMP", "INDOOR HUM", "PRESSURE", "CO2", "HA 1", "HA 2", "HA 3", "HA 4", "OUTDOOR PRES"]
+    set_action:
+      - lambda: |-
+          auto i = id(shub_slot4_sel).index_of(x);
+          if (!i.has_value()) return;
+          id(shub_p4) = (int) *i;
+          id(shub_pin)[4] = (int) *i;
+          id(shub_slot4_sel).publish_state(x);
+          id(shub_refresh).execute();
+  - platform: template
+    name: Sensor Slot 6
+    id: shub_slot5_sel
+    entity_category: config
+    options: ["AUTO", "OUTDOOR TEMP", "OUTDOOR HUM", "INDOOR TEMP", "INDOOR HUM", "PRESSURE", "CO2", "HA 1", "HA 2", "HA 3", "HA 4", "OUTDOOR PRES"]
+    set_action:
+      - lambda: |-
+          auto i = id(shub_slot5_sel).index_of(x);
+          if (!i.has_value()) return;
+          id(shub_p5) = (int) *i;
+          id(shub_pin)[5] = (int) *i;
+          id(shub_slot5_sel).publish_state(x);
+          id(shub_refresh).execute();
+
+http_request:
+  timeout: 20s
+  verify_ssl: false
+  watchdog_timeout: 30s    # 請求期間放寬看門狗,避免 TLS 慢時重啟
+  buffer_size_rx: 8192
+  buffer_size_tx: 8192     # OpenSky 的 JWT token 有 2~3KB,預設 512B 塞不下
+
+globals:
+  - { id: os_token,     type: std::string }
+  - { id: os_token_exp, type: uint32_t, initial_value: '0' }   # millis秒
+  - { id: ac_lat, type: 'std::vector<float>' }
+  - { id: ac_lon, type: 'std::vector<float>' }
+  - { id: ac_trk, type: 'std::vector<float>' }   # 航向(度)
+  - { id: ac_vel, type: 'std::vector<float>' }   # 地速(m/s)
+  - { id: ac_alt, type: 'std::vector<float>' }   # 高度(m)
+  - { id: ac_cs,  type: 'std::vector<std::string>' }
+  - { id: ac_sq,  type: 'std::vector<std::string>' }   # squawk(三家來源都有)
+  - { id: ac_ty,  type: 'std::vector<std::string>' }   # ICAO 機型代碼(OpenSky 無,會是空字串)
+  # 以下四項只有 readsb v2(airplanes.live / adsb.lol)提供,OpenSky 一律空值
+  - { id: ac_reg,  type: 'std::vector<std::string>' }  # 註冊號(B-5416)
+  - { id: ac_desc, type: 'std::vector<std::string>' }  # 機型全名,查表失敗時的後備
+  - { id: ac_cat,  type: 'std::vector<std::string>' }  # ADS-B 發射器類別(A3…),通用輪廓用
+  - { id: ac_hex,  type: 'std::vector<uint32_t>' }     # ICAO24 位址,查註冊國用
+  - { id: ac_vr,  type: 'std::vector<float>' }   # 垂直速率(m/s)
+  - { id: ac_lc,  type: 'std::vector<uint32_t>' } # last_contact(epoch秒),ATC 訊號延遲判斷
+  - { id: slot_map, type: 'std::vector<int>' }   # 標記槽 -> 航班索引
+  - { id: sel_cs_g, type: std::string }          # 選取中的呼號
+  - { id: spec_on, type: bool, initial_value: 'false' }  # 機型徽章按下 → 顯示輪廓與規格
+  - { id: fetch_ms,    type: uint32_t, initial_value: '0' }
+  - { id: poll_tick,   type: int,      initial_value: '0' }
+  - { id: sweep_angle, type: float,    initial_value: '0' }
+  - { id: slot_angle, type: 'std::vector<float>' }   # 各槽方位角(度,-1=隱藏)
+  # 新燒錄預設開地圖與回波(#23:新使用者以為沒有地圖);已存過的裝置照 NVS
+  - id: map_on
+    type: bool
+    restore_value: true
+    initial_value: 'true'
+  - id: echo_on
+    type: bool
+    restore_value: true
+    initial_value: 'true'
+  - { id: info_on, type: bool, initial_value: 'false' }   # i 鈕:右下面板顯示系統資訊
+  - id: atc_on
+    type: bool
+    restore_value: true
+    initial_value: 'false'
+  # 三指下滑截圖手勢狀態
+  - { id: shot_armed, type: bool,     initial_value: 'false' }
+  - { id: shot_y0,    type: float,    initial_value: '0' }
+  - { id: shot_ms,    type: uint32_t, initial_value: '0' }
+  - { id: sys_tab, type: int, initial_value: '0' }   # SYS 面板分頁:0=SYSTEM 1=ATC CONF
+  - id: poll_when_off
+    type: bool
+    restore_value: true
+    initial_value: 'false'    # 背光關閉時仍持續抓取(設定頁勾選)
+  - { id: rot_flip, type: bool, restore_value: true, initial_value: 'false' }   # #29 設定頁 FLIP 180:畫面翻轉 180°(只有支援的板子會顯示按鈕,見 disp_flip_apply)
+  - { id: cfg_wait, type: int, initial_value: '0' }   # #29 NETWORK 頁 SAVE 結果:0 回主畫面 / 1 等連線 / 2 留在本頁(wifi_cfg.h save())
+  - { id: sweep_on, type: bool, restore_value: true, initial_value: 'true' }   # 雷達掃描線動畫開關(#21;設定頁 RADAR SWEEP / 網頁 Radar Sweep)
+  - { id: alt_color_on, type: bool, restore_value: true, initial_value: 'true' }   # 依高度上色(ATC CONF 的 FL COLOR;雷達目標與 strip 色條一起換)
+  - { id: ppi_on, type: bool, restore_value: true, initial_value: 'false' }       # PPI 模式(ATC CONF 的 PPI):圓點、掃描線掃到才更新位置、餘暉殘影(PLAN_PPI.md)
+  - { id: lbl_all_on, type: bool, restore_value: true, initial_value: 'true' }   # #34 FLT LABEL:全部飛機顯示資料標籤;關掉 = 只顯示選中的(ATC 衝突告警者例外)
+  - id: data_src
+    type: int
+    restore_value: true
+    initial_value: '${default_data_src}'        # 0=OpenSky 1=A.LIVE 2=ADSB.LOL 3=ADSB.FI 4=MERGE
+  # ATC 圖層開關(右下面板設定,各自存 NVS)
+  - { id: atc_asp_on, type: bool, restore_value: true, initial_value: 'true' }   # 空域邊界
+  - { id: atc_rwy_on, type: bool, restore_value: true, initial_value: 'true' }   # 跑道+延伸線
+  - { id: atc_apt_on, type: bool, restore_value: true, initial_value: 'true' }   # 機場
+  - { id: atc_fix_on, type: bool, restore_value: true, initial_value: 'true' }   # 導航點
+  - { id: atc_route_on, type: bool, restore_value: true, initial_value: 'false' }  # 標籤起訖站行(逐架查 lookup_route)
+  - { id: echo_opa, type: int, restore_value: true, initial_value: '100' }       # 回波透明度 20~100%(ATC CONF 滑桿,#23)
+  - { id: tz_sel, type: int, restore_value: true, initial_value: '${default_tz_sel}' }             # 時區下拉選擇(index，對齊 tz_posix)
+  - { id: tz_auto, type: std::string, restore_value: true, max_restore_data_length: 48 }   # AUTO 上次查到的 POSIX TZ(開機不必等網路)
+  # 夜間模式(背光無 PWM 的板子用):100=不暗化 5=最暗;night_ov 為 LVGL top layer 遮罩
+  - { id: night_level, type: int, restore_value: true, initial_value: '100' }
+  - { id: night_ov, type: 'lv_obj_t *', initial_value: 'nullptr' }
+  - { id: units_imperial, type: bool, restore_value: true, initial_value: '${default_units_imperial}' } # 顯示單位:false=公制(°C/km/h/km/m)，true=英制(°F/mph/mi/ft)
+  # ATC 模式:方塊+向量線+軌跡尾跡+STCA 衝突告警用的狀態
+  - { id: trail_lat, type: 'std::vector<float>' }   # 10 槽 x 3 筆歷史,索引 slot*3+k
+  - { id: trail_lon, type: 'std::vector<float>' }
+  - { id: trail_cs,  type: 'std::vector<std::string>' }   # 各軌跡槽目前記錄的呼號(換機時作廢舊歷史)
+  - { id: conflict_slot, type: 'std::vector<uint8_t>' }   # 各槽是否觸發 STCA 衝突告警
+  - { id: lbl_side, type: 'std::vector<uint8_t>' }        # 各槽標籤位置 0=右 1=左(避開向量線)
+  # #24 時鐘/感測器頁:格數 0=AUTO 或 1/2/3/4/6;各格指定 0=自動、1..10 = shub::Key+1
+  - { id: shub_mode, type: int, restore_value: true, initial_value: '0' }
+  - { id: shub_big, type: bool, restore_value: true, initial_value: 'false' }   # 時鐘頁大時鐘模式
+  - { id: shub_ctrl, type: uint8_t, restore_value: true, initial_value: '0' }  # 時鐘頁卡片區 shub::Mode:0=SENSOR 1=CTRL 2=ALARM(以前是 bool,舊值照用)
+  - { id: sweep_per, type: int, restore_value: true, initial_value: '2' }      # 掃描一圈:0=4.8s 1=6s 2=12s
+  - { id: shub_pin, type: 'std::vector<int>' }   # 開機時由下面 6 個 NVS 值組成
+  - { id: shub_p0, type: int, restore_value: true, initial_value: '0' }
+  - { id: shub_p1, type: int, restore_value: true, initial_value: '0' }
+  - { id: shub_p2, type: int, restore_value: true, initial_value: '0' }
+  - { id: shub_p3, type: int, restore_value: true, initial_value: '0' }
+  - { id: shub_p4, type: int, restore_value: true, initial_value: '0' }
+  - { id: shub_p5, type: int, restore_value: true, initial_value: '0' }
+  # #22 航班 strip 列表
+  - { id: list_on, type: bool, restore_value: true, initial_value: 'false' }   # 右欄是否為列表模式(重開機沿用)
+  - { id: list_page, type: int, initial_value: '0' }                           # 目前頁數(超出範圍時 strips_update 會繞回)
+  - { id: strip_map, type: 'std::vector<int>' }                                 # 各 strip 對應的資料索引,-1=空
+  - { id: sel_route_g, type: std::string }                                      # 選中航班的起訖站(給 strip 第 3 行)
+  # 舊版(4 組)的鬧鐘:只在第一次開機搬進 alarm_ui.h 的表(PLAN_ALARM.md),之後不再使用
+  - { id: al0, type: uint32_t, restore_value: true, initial_value: '0' }
+  - { id: al1, type: uint32_t, restore_value: true, initial_value: '0' }
+  - { id: al2, type: uint32_t, restore_value: true, initial_value: '0' }
+  - { id: al3, type: uint32_t, restore_value: true, initial_value: '0' }
+  - { id: alarm_ringing, type: bool, initial_value: 'false' }
+  - { id: snooze_at, type: uint32_t, initial_value: '0' }   # >0=貪睡中,到期 epoch 秒
+  - { id: ring_last_ms, type: uint32_t, initial_value: '0' }   # 上次向喇叭發聲的 millis
+  - { id: wake_ms,   type: uint32_t, initial_value: '0' }
+  - { id: kb_target, type: int,      initial_value: '0' }   # 0=lat 1=lon 2=rng 3=poll
+  - { id: wx_last_ms, type: uint32_t, initial_value: '0' }  # 上次抓天氣的 millis,0=立即抓
+  - { id: maps_key, type: std::string }                     # 上次**成功**下載的「座標,層級」;相同就不重抓
+  - { id: maps_key_try, type: std::string }                 # 進行中那次的 key,成功才寫進 maps_key
+  - { id: maps_try_ms, type: uint32_t, initial_value: '0' } # 上次嘗試的 millis(失敗後 5 分鐘再試)
+  - { id: ring_spk, type: std::string }                      # 響鈴中鬧鐘解析出的喇叭(貪睡重響沿用)
+  - { id: ring_kind, type: int, initial_value: '0' }         # 響鈴中鬧鐘的聲音 alarmpk::Sound(alarm_arm 解析,含退回 DEFAULT)
+  - { id: ring_media, type: std::string }                    # MUSIC 的 media_content_id
+  - { id: ring_mtype, type: std::string }                    # MUSIC 的 media_content_type
+  - { id: ring_voice, type: int, initial_value: '15' }       # VOICE 播報項目
+  - { id: ring_msg, type: std::string }                      # 最近一次播報的內容(log / 除錯)
+  - { id: spk_poll_ms, type: uint32_t, initial_value: '0' }  # MUSIC 響鈴中上次查喇叭狀態的 millis
+
+script:
+  - id: fetch_flights            # 丟給 core 1 背景 task,UI 不阻塞
+    mode: single
+    then:
+      - lambda: |-
+          radar_bg::request_states(id(opensky_client_id).state,
+                                   secrets::os_secret,
+                                   id(home_lat).state, id(home_lon).state,
+                                   id(radar_range).state, id(data_src));
+
+  - id: select_slot
+    parameters:
+      slot: int
+    then:
+      - lambda: |-
+          // 點選改判「離觸點最近的航跡」:mark 容器裝著呼號標籤,熱區比圖示大得多,
+          // 兩機靠得近時常常是鄰機的標籤壓在上面,只信被點到的 slot 就會選錯。改成
+          // 拿觸點對所有圈內航機算距離取最近者(超過 RS(48) 才退回 slot,例如點在
+          // 呼號的遠端)。外插算法與畫面同一套,選取才不會跟眼睛看到的差一拍。
+          int i = -1;
+          {
+            lv_indev_t *indev = lv_indev_get_act();
+            lv_point_t pt{0, 0};
+            if (indev) lv_indev_get_point(indev, &pt);
+            float lat0 = id(home_lat).state, lon0 = id(home_lon).state;
+            float rng = id(radar_range).state;
+            float coslat = cosf(lat0 * 3.14159265f / 180.0f);
+            float dt = (id(fetch_ms) > 0) ? (millis() - id(fetch_ms)) / 1000.0f : 0.0f;
+            if (dt > 180.0f) dt = 180.0f;
+            int best_d2 = RS(48) * RS(48) + 1;
+            for (int k = 0; k < (int) id(ac_lat).size(); k++) {
+              float rad = id(ac_trk)[k] * 3.14159265f / 180.0f;
+              float vkm = id(ac_vel)[k] * dt / 1000.0f;
+              float e  = (id(ac_lon)[k] - lon0) * 111.320f * coslat + vkm * sinf(rad);
+              float no = (id(ac_lat)[k] - lat0) * 110.574f          + vkm * cosf(rad);
+              if (e * e + no * no > rng * rng) continue;
+              int dx = RS(240) + (int) (e / rng * (float) RADAR_R) - (int) pt.x;
+              int dy = RS(240) - (int) (no / rng * (float) RADAR_R) - (int) pt.y;
+              if (ppi::g_on) {   // PPI:光點停在上次被掃到的位置,照看到的位置算;還沒被掃到的看不到、不能點
+                uint32_t hex = (k < (int) id(ac_hex).size()) ? id(ac_hex)[k] : 0;
+                int pi = ppi::find(ppi::key(hex, id(ac_cs)[k]));
+                if (pi < 0 || !ppi::g_tab[pi].n) continue;
+                dx = ppi::g_tab[pi].x[0] - (int) pt.x;
+                dy = ppi::g_tab[pi].y[0] - (int) pt.y;
+              }
+              int d2 = dx * dx + dy * dy;
+              if (d2 < best_d2) { best_d2 = d2; i = k; }
+            }
+          }
+          if (i < 0) {
+            if (slot < 0 || slot >= (int) id(slot_map).size()) return;
+            i = id(slot_map)[slot];
+          }
+          if (i < 0 || i >= (int) id(ac_cs).size()) return;
+          id(select_index).execute(i);
+
+  - id: select_index           # 依資料索引選機/取消選取(雷達點選與 strip 列表共用)
+    parameters:
+      i: int
+    then:
+      - lambda: |-
+          if (i < 0 || i >= (int) id(ac_cs).size()) return;
+          id(spec_on) = false;   // 換機/取消選取都回到航班資訊(規格是上一台的)
+          if (id(info_on)) {   // 點選飛機 → 退出系統資訊顯示
+            id(info_on) = false;
+            lv_obj_clear_state((lv_obj_t *) id(info_btn), LV_STATE_CHECKED);
+            lv_obj_set_style_text_color(id(info_btn_l), lv_color_hex(0x00C060), 0);
+          }
+          if (!id(sel_cs_g).empty() && id(ac_cs)[i] == id(sel_cs_g)) {
+            // 再點一次同一台 → 取消選取,右下角換回天氣
+            id(sel_cs_g).clear();
+            id(show_weather).execute();
+            return;
+          }
+          id(sel_cs_g) = id(ac_cs)[i];
+          id(sel_route_g).clear();
+          lv_label_set_text(id(sel_cs_l), id(ac_cs)[i].c_str());
+          lv_label_set_text(id(sel_route_l), "ROUTE ...");
+          float lat0 = id(home_lat).state, lon0 = id(home_lon).state;
+          float coslat = cosf(lat0 * 3.14159265f / 180.0f);
+          float e = (id(ac_lon)[i] - lon0) * 111.320f * coslat;
+          float no = (id(ac_lat)[i] - lat0) * 110.574f;
+          float brg = atan2f(e, no) * 57.29578f;
+          if (brg < 0) brg += 360.0f;
+          char b[48];
+          snprintf(b, sizeof(b), id(units_imperial) ? "ALT %5.0f ft    FL%03.0f" : "ALT %5.0f m     FL%03.0f",
+                   id(ac_alt)[i] * (id(units_imperial) ? 3.2808f : 1.0f), id(ac_alt)[i] * 0.032808f);
+          lv_label_set_text(id(sel_l1), b);
+          snprintf(b, sizeof(b), id(units_imperial) ? "SPD %5.0f mph   %03.0f kt" : "SPD %5.0f km/h  %03.0f kt",
+                   id(ac_vel)[i] * (id(units_imperial) ? 2.2369f : 3.6f), id(ac_vel)[i] * 1.9438f);
+          lv_label_set_text(id(sel_l2), b);
+          snprintf(b, sizeof(b), id(units_imperial) ? "VS  %+5.0f fpm   TRK %03.0f"
+                                                    : "VS   %+02.1f m/s   TRK %03.0f",
+                   id(ac_vr)[i] * (id(units_imperial) ? 196.85f : 1.0f), id(ac_trk)[i]);
+          lv_label_set_text(id(sel_l3), b);
+          snprintf(b, sizeof(b), id(units_imperial) ? "DIST %4.0f mi    BRG %03.0f" : "DIST %4.0f km    BRG %03.0f",
+                   sqrtf(e * e + no * no) * (id(units_imperial) ? 0.6214f : 1.0f), brg);
+          lv_label_set_text(id(sel_l4), b);
+          radar_sq_line(id(sel_l5),
+              i < (int) id(ac_sq).size() ? id(ac_sq)[i].c_str() : "");
+          // OpenSky 不給機型:選中這一架就用 ICAO24 向 adsbdb 補查(背景+快取)
+          if (i < (int) id(ac_ty).size())
+            radar_bg::type_fill(id(ac_ty)[i], id(ac_reg)[i], id(ac_desc)[i], id(ac_hex)[i]);
+          radar_type_badge(id(sel_type_l),
+              i < (int) id(ac_ty).size() ? id(ac_ty)[i].c_str() : "");
+      - script.execute: fetch_route
+      - script.execute: atc_panel_sync   # 選機→藏圖層面板;取消選取→ATC 模式下重新顯示
+      - lambda: 'if (id(list_on)) id(strips_update).execute();'   # strip 反白立即跟上
+
+  - id: list_apply             # #22 把手:切換右欄「控制項 ↔ strip 列表」
+    mode: single
+    then:
+      - lambda: |-
+          bool on = id(list_on);
+          if (on && id(info_on)) {   // 進列表 → 退出系統資訊(按鈕會被藏起來,否則關不掉)
+            id(info_on) = false;
+            lv_obj_clear_state((lv_obj_t *) id(info_btn), LV_STATE_CHECKED);
+            lv_obj_set_style_text_color(id(info_btn_l), lv_color_hex(0x00C060), 0);
+            if (id(sel_cs_g).empty()) id(show_weather).execute();
+          }
+          // 選機區(sel_*)不必逐一藏:strip_box 不透明且疊在上層,直接蓋住
+          lv_obj_t *ctl[] = {
+            id(coords_label),
+            (lv_obj_t *) id(map_btn), (lv_obj_t *) id(echo_btn), (lv_obj_t *) id(atc_btn),
+            (lv_obj_t *) id(pwr_btn), (lv_obj_t *) id(info_btn),
+          };
+          for (auto *o : ctl) {
+            if (on) lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN);
+            else    lv_obj_clear_flag(o, LV_OBJ_FLAG_HIDDEN);
+          }
+          lv_obj_t *lst[] = {
+            (lv_obj_t *) id(strip_box), (lv_obj_t *) id(list_prev),
+            (lv_obj_t *) id(list_next), id(list_page_l),
+          };
+          for (auto *o : lst) {
+            if (on) lv_obj_clear_flag(o, LV_OBJ_FLAG_HIDDEN);
+            else    lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN);
+          }
+          // 把手:收合時在分隔線上(▲=把控制項收起),展開時移到小時鐘下方的翻頁列(▼=放回控制項)
+          lv_obj_set_y((lv_obj_t *) id(list_handle), on ? RS(52) : RS(186));
+          // 大時鐘藏起來,改用左上角的小時鐘(on_time 每秒兩個都更新)
+          clocksplit::show(!on);   // 大時鐘(時:分 + :秒 兩個標籤)
+          if (on) lv_obj_clear_flag(id(list_clock_l), LV_OBJ_FLAG_HIDDEN);
+          else    lv_obj_add_flag(id(list_clock_l), LV_OBJ_FLAG_HIDDEN);
+          lv_label_set_text(id(list_handle_l), on ? LV_SYMBOL_DOWN : LV_SYMBOL_UP);
+      - script.execute: atc_panel_sync
+      - script.execute: strips_update
+
+  - id: strips_update          # #22 依距離排序填入 strip;只在列表模式下有作用
+    mode: single
+    then:
+      - lambda: |-
+          if (!id(list_on)) return;
+          const int ROWS = 6;   // strip_box 在小時鐘下方(高 364):5×50 + 選中展開 68 = 318
+          lv_obj_t *box[ROWS] = { id(st0), id(st1), id(st2), id(st3), id(st4), id(st5) };
+          lv_obj_t *bar[ROWS] = { id(st0_bar), id(st1_bar), id(st2_bar), id(st3_bar), id(st4_bar), id(st5_bar) };
+          lv_obj_t *la[ROWS] = { id(st0_a), id(st1_a), id(st2_a), id(st3_a), id(st4_a), id(st5_a) };
+          lv_obj_t *lb[ROWS] = { id(st0_b), id(st1_b), id(st2_b), id(st3_b), id(st4_b), id(st5_b) };
+          lv_obj_t *lc[ROWS] = { id(st0_c), id(st1_c), id(st2_c), id(st3_c), id(st4_c), id(st5_c) };
+          auto set_txt = [](lv_obj_t *l, const char *t) {   // 文字沒變就不重設,省重繪
+            if (strcmp(lv_label_get_text(l), t) != 0) lv_label_set_text(l, t);
+          };
+          // 雷達圈內的航機,依與 home 的距離由近到遠
+          float lat0 = id(home_lat).state, lon0 = id(home_lon).state;
+          float rng = id(radar_range).state;
+          float coslat = cosf(lat0 * 3.14159265f / 180.0f);
+          int n = (int) id(ac_lat).size();
+          std::vector<std::pair<float, int>> v;
+          v.reserve(n);
+          int sel = -1;
+          for (int k = 0; k < n; k++) {
+            float e  = (id(ac_lon)[k] - lon0) * 111.320f * coslat;
+            float no = (id(ac_lat)[k] - lat0) * 110.574f;
+            float d = sqrtf(e * e + no * no);
+            if (d > rng) continue;
+            v.push_back({d, k});
+          }
+          std::sort(v.begin(), v.end());
+          int cnt = (int) v.size();
+          int pos = -1;   // 選中航班在排序後的位置
+          for (int k = 0; k < cnt; k++)
+            if (!id(sel_cs_g).empty() && id(ac_cs)[v[k].second] == id(sel_cs_g)) { pos = k; sel = v[k].second; break; }
+          int pages = cnt > 0 ? (cnt + ROWS - 1) / ROWS : 1;
+          if (id(list_page) < 0) id(list_page) = pages - 1;   // 翻頁繞回
+          if (id(list_page) >= pages) id(list_page) = 0;
+          int start = id(list_page) * ROWS;
+          // 本頁要顯示的資料索引;選中的航班不在本頁時釘在第一條
+          std::vector<std::pair<float, int>> rows;
+          if (pos >= 0 && (pos < start || pos >= start + ROWS)) rows.push_back(v[pos]);
+          for (int k = start; k < cnt && (int) rows.size() < ROWS; k++) rows.push_back(v[k]);
+          // STCA 旗標是依顯示槽記的,換算回資料索引
+          std::vector<uint8_t> cfl(n, 0);
+          for (size_t s = 0; s < id(slot_map).size() && s < id(conflict_slot).size(); s++) {
+            int di = id(slot_map)[s];
+            if (id(conflict_slot)[s] && di >= 0 && di < n) cfl[di] = 1;
+          }
+          id(strip_map).assign(ROWS, -1);
+          bool imp = id(units_imperial);
+          int y = 0;
+          char b[48];
+          for (int r = 0; r < ROWS; r++) {
+            if (r >= (int) rows.size()) { lv_obj_add_flag(box[r], LV_OBJ_FLAG_HIDDEN); continue; }
+            int i = rows[r].second;
+            float d = rows[r].first;
+            id(strip_map)[r] = i;
+            bool is_sel = (i == sel);
+            // 第 1 行:呼號 + 機型
+            const char *ty = (i < (int) id(ac_ty).size() && !id(ac_ty)[i].empty()) ? id(ac_ty)[i].c_str() : "----";
+            snprintf(b, sizeof(b), "%-9s%s", id(ac_cs)[i].c_str(), ty);
+            set_txt(la[r], b);
+            // 第 2 行:飛行高度(FL)+ 爬升/下降 + 地速(kt)+ 距離
+            float alt = id(ac_alt)[i];
+            float vr = i < (int) id(ac_vr).size() ? id(ac_vr)[i] : 0.0f;
+            char trend = vr > 1.5f ? '^' : (vr < -1.5f ? 'v' : ' ');
+            char altb[12];
+            // 高度 0 但速度快(> 50 m/s ≈ 100kt)= 資料源沒給高度,不是在地面
+            if (alt < 30.0f) snprintf(altb, sizeof(altb), id(ac_vel)[i] > 50.0f ? "FL---" : "GND  ");
+            else             snprintf(altb, sizeof(altb), "FL%03.0f", alt * 0.032808f);
+            snprintf(b, sizeof(b), "%s %c %4.0fkt %5.1f%s", altb, trend, id(ac_vel)[i] * 1.9438f,
+                     d * (imp ? 0.6214f : 1.0f), imp ? "mi" : "km");
+            set_txt(lb[r], b);
+            // 第 3 行:只有選中的才展開,顯示起訖站
+            if (is_sel) {
+              set_txt(lc[r], id(sel_route_g).empty() ? "ROUTE ..." : id(sel_route_g).c_str());
+              lvq::show(lc[r], true);
+            } else {
+              lv_obj_add_flag(lc[r], LV_OBJ_FLAG_HIDDEN);
+            }
+            int h = is_sel ? RS(68) : RS(46);
+            lv_obj_set_y(box[r], y);
+            lv_obj_set_height(box[r], h);
+            lv_obj_set_height(bar[r], h);
+            y += h + RS(4);
+            // 配色:左側色條=STCA 紅 / 爬升亮綠 / 下降琥珀 / 平飛綠;
+            // 依高度上色時色條改成跟雷達目標同一個高度色(爬升下降看第 2 行的 ^ v)
+            // 選中=外框改成與色條同色(2px)+ 呼號行白色,底色不反白
+            uint32_t bc = cfl[i] ? 0xFF3030 : id(alt_color_on) ? sweepfx::alt_rgb(alt)
+                        : (trend == '^' ? 0x00FF41 : (trend == 'v' ? 0xE8A020 : 0x00A050));
+            // 樣式與顯示旗標先比對再設(sweep_fx.h 的 lvq):LVGL 的 set_style/clear_flag
+            // 不檢查新舊值,一呼叫就重繪 —— P4 上 6 條 strip 每秒整條重畫(main 的 0f960c2)
+            lvq::bg_color(bar[r], lv_color_hex(bc));
+            lvq::bg_color(box[r], lv_color_hex(is_sel ? 0x10281A : 0x0A1F12));
+            lvq::border(box[r], lv_color_hex(is_sel ? bc : 0x003820), is_sel ? 2 : 1);
+            lvq::text_color(la[r], lv_color_hex(is_sel ? 0xFFFFFF : 0xD2E6D7));
+            lvq::text_color(lb[r], lv_color_hex(0xD2E6D7));
+            lvq::text_color(lc[r], lv_color_hex(0x9AB8A2));
+            lvq::show(box[r], true);
+          }
+          if (cnt > 0) snprintf(b, sizeof(b), "%d/%d", id(list_page) + 1, pages);
+          else         snprintf(b, sizeof(b), "--");
+          set_txt(id(list_page_l), b);
+
+  - id: toggle_spec            # 機型徽章當按鈕:輪廓+規格 ↔ 航班資訊
+    mode: single
+    then:
+      - lambda: |-
+          if (id(sel_cs_g).empty() || id(info_on)) return;
+          id(spec_on) = !id(spec_on);
+          if (id(spec_on)) {
+            // 選取狀態存的是呼號不是索引(每輪重排),要現查
+            int i = -1;
+            for (size_t k = 0; k < id(ac_cs).size(); k++)
+              if (id(ac_cs)[k] == id(sel_cs_g)) { i = (int) k; break; }
+            if (i >= 0)
+              radar_fill_spec(id(spec_img), id(spec_l0), id(spec_l1), id(spec_l2),
+                              id(spec_l3), id(spec_l4), id(spec_l5), id(spec_l6),
+                              id(spec_l7),
+                              id(ac_ty)[i].c_str(), id(ac_reg)[i].c_str(),
+                              id(ac_desc)[i].c_str(), id(ac_cat)[i].c_str(),
+                              id(ac_hex)[i], id(ac_cs)[i].c_str(),
+                              id(units_imperial));
+            // 掃描動畫只在使用者按下徽章時放一次;面板每秒的重填不重放
+            radar_sil_scan(id(spec_img), id(spec_scan_cover), id(spec_scan_line));
+          }
+      - script.execute: atc_panel_sync
+
+  - id: show_sysinfo           # i 鈕開啟時,右下角面板顯示系統資訊(每秒刷新)
+    mode: single
+    then:
+      - lambda: |-
+          radar_show_sysinfo(id(sel_cs_l), id(sel_route_l), id(sel_l5), id(sel_l1),
+                             id(sel_l2), id(sel_l3), id(sel_l4),
+                             (int) wifi::global_wifi_component->wifi_rssi(), "${fw_version}");
+          // sel_l5(SQUAWK 列)由 radar_show_sysinfo 填入 MAP 狀態,不清空
+          radar_type_badge(id(sel_type_l), "");   // 隱藏機型徽章(標題列改顯示面板名稱)
+
+  - id: shub_ha_poll           # #24 讀 HA 1~4 選定實體的數值(背景,一次請求)
+    mode: single
+    then:
+      - lambda: |-
+          if (secrets::ha_token.empty() || !wifi::global_wifi_component->is_connected()) return;
+          std::string ids;
+          std::string E[4] = { id(ha_sens0).state, id(ha_sens1).state, id(ha_sens2).state, id(ha_sens3).state };
+          for (auto &e : E) {
+            bool ok = !e.empty() && e.find('.') != std::string::npos;
+            for (char c : e) if (!(isalnum((unsigned char) c) || c == '_' || c == '.')) ok = false;
+            if (!ok) continue;   // 只接受合法 entity_id,模板裡直接用單引號包起來
+            if (!ids.empty()) ids += ",";
+            ids += e;
+          }
+          if (ids.empty()) return;
+          std::string url = id(ha_url).state;
+          if (url.empty()) url = "http://homeassistant.local:8123";
+          radar_bg::request_ha_vals(url, secrets::ha_token, ids);
+
+  - id: sweep_per_apply        # 掃描轉速套用:掃描線與飛機餘暉、設定頁按鈕字、網頁選單
+    mode: single
+    then:
+      - lambda: |-
+          static const uint32_t MS[3] = {4800, 6000, 12000};
+          static const char *const TXT[3] = {"4.8 s / TURN", "6 s / TURN", "12 s / TURN"};
+          int p = id(sweep_per);
+          if (p < 0 || p > 2) p = 2;
+          sweepfx::g_period = MS[p];
+          lv_label_set_text(id(sweep_per_l), TXT[p]);
+          id(sweep_per_sel)->publish_state((size_t) p);
+
+  - id: ctl_poll               # 時鐘頁 CTRL:讀選定實體的狀態(只在 CTRL 顯示中;背景請求)
+    mode: single
+    then:
+      - lambda: |-
+          ctrl::set_ha(!secrets::ha_token.empty());
+          if (!ctrl::g_ha_ok || !shub::g_ctrl || !wifi::global_wifi_component->is_connected()) return;
+          if (lv_scr_act() != id(clock_page)->obj) return;
+          std::string ids = ctrl::ids_csv();
+          if (ids.empty()) return;
+          std::string url = id(ha_url).state;
+          if (url.empty()) url = "http://homeassistant.local:8123";
+          radar_bg::request_ctl_states(url, secrets::ha_token, ids);
+
+  - id: preset_sync            # #18 目前座標 → 網頁 select / 名稱 / 面板下拉同步
+    mode: queued
+    then:
+      - lambda: |-
+          if (!preset::g_ready) return;   // 開機還原數值時 LVGL / 選項還沒好
+          int i = preset::match(id(home_lat).state, id(home_lon).state, id(radar_range).state);
+          id(preset_sel).publish_state((size_t) (i + 1));
+          id(preset_name).publish_state(i >= 0 ? preset::g_t.name[i] : "");
+          id(preset_list_ts).publish_state(preset::g_list);
+          // 清單打開時 LVGL 的清單 label 直接指著舊選項字串,換選項會釋放它(畫出亂碼/空白)
+          // → 內容沒變就不換;要換先把清單關掉
+          lv_obj_t *dd = id(preset_dd)->obj;
+          if (strcmp(lv_dropdown_get_options(dd), preset::g_dd) != 0) {
+            if (lv_dropdown_is_open(dd)) lv_dropdown_close(dd);
+            lv_dropdown_set_options(dd, preset::g_dd);
+          }
+          lv_dropdown_set_selected(dd, i + 1);
+  - id: shub_refresh           # #24 時鐘頁:重排 + 刷新(頁面不在畫面上就跳過)
+    mode: single
+    then:
+      - lambda: |-
+          shub::g_ha_enabled = !secrets::ha_token.empty();
+          if (lv_scr_act() != id(clock_page)->obj) return;
+          shub::layout(id(shub_mode), id(shub_pin).data());
+          shub::refresh(id(units_imperial));
+          static const char *GL[7] = {"AUTO", "1", "2", "3", "4", "", "6"};
+          int m = id(shub_mode);
+          char b[16];
+          snprintf(b, sizeof(b), "GRID %s", (m >= 0 && m <= 6) ? GL[m] : "?");
+          lv_label_set_text(id(cp_grid_l), b);
+
+  - id: show_weather           # 無選取航班時,右下角面板顯示在地天氣(Open-Meteo)
+    mode: single
+    then:
+      - lambda: |-
+          if (id(info_on)) return;   // 系統資訊顯示中,不覆蓋
+          lv_label_set_text(id(sel_cs_l), "LOCAL WX");
+          lv_label_set_text(id(sel_route_l), "TAP AIRCRAFT TO TRACK");
+          if (!radar_bg::g_wx_valid) {
+            lv_label_set_text(id(sel_l1), "WAITING FOR DATA ...");
+            lv_label_set_text(id(sel_l2), "");
+            lv_label_set_text(id(sel_l3), "");
+            lv_label_set_text(id(sel_l4), "");
+            lv_label_set_text(id(sel_l5), "");
+            radar_type_badge(id(sel_type_l), "");   // 隱藏機型徽章
+            return;
+          }
+          static const char *PTS[16] = { "N","NNE","NE","ENE","E","ESE","SE","SSE",
+                                         "S","SSW","SW","WSW","W","WNW","NW","NNW" };
+          char b[48];
+          snprintf(b, sizeof(b), id(units_imperial) ? "TEMP %6.1f F" : "TEMP %6.1f C",
+                   id(units_imperial) ? radar_bg::g_wx.temp * 1.8f + 32.0f : radar_bg::g_wx.temp);
+          lv_label_set_text(id(sel_l1), b);
+          snprintf(b, sizeof(b), "HUM  %6.0f %%", radar_bg::g_wx.hum);
+          lv_label_set_text(id(sel_l2), b);
+          snprintf(b, sizeof(b), id(units_imperial) ? "WIND %6.1f mph" : "WIND %6.1f km/h",
+                   radar_bg::g_wx.wspd * (id(units_imperial) ? 0.6214f : 1.0f));
+          lv_label_set_text(id(sel_l3), b);
+          float wd = radar_bg::g_wx.wdir;
+          if (wd < 0) wd = 0;
+          int pi = ((int) ((wd + 11.25f) / 22.5f)) % 16;
+          snprintf(b, sizeof(b), "DIR  %6.0f  %s", wd, PTS[pi]);
+          lv_label_set_text(id(sel_l4), b);
+          lv_label_set_text(id(sel_l5), "");   // 這面板只用 4 行,清掉航班的 SQUAWK
+          radar_type_badge(id(sel_type_l), "");   // 也隱藏機型徽章(標題列改顯示面板名稱)
+
+  - id: fetch_route            # 查起訖機場(背景執行,見 radar_fetch.h lookup_route)
+    mode: single
+    then:
+      - lambda: 'radar_bg::request_route(id(sel_cs_g));'
+
+  - id: take_screenshot        # 三指下滑:快照 framebuffer → :8081/screenshot.bmp,發 HA 事件觸發下載
+    mode: single
+    then:
+      - lambda: |-
+          if (screenshot_capture(id(main_display))) {
+            char sb[64];
+            if (g_shot_path[0])   // 有 TF 卡就顯示檔名,否則指向 HTTP
+              snprintf(sb, sizeof(sb), "SCREENSHOT -> SD:%s", g_shot_path);
+            else
+              snprintf(sb, sizeof(sb), "SCREENSHOT -> :8081/screenshot.bmp");
+            lv_label_set_text(id(status_label), sb);
+          } else {
+            lv_label_set_text(id(status_label), "SCREENSHOT FAILED");
+          }
+      - homeassistant.event:
+          event: esphome.flight_radar_screenshot
+
+  - id: sweep_apply            # 掃描線開關套用:按鈕勾選狀態、掃描線/尾巴顯示、網頁開關同步
+    mode: single
+    then:
+      - lambda: |-
+          const bool on = id(sweep_on);
+          lv_obj_t *btn = (lv_obj_t *) id(sweep_btn);
+          if (on) lv_obj_add_state(btn, LV_STATE_CHECKED);
+          else    lv_obj_clear_state(btn, LV_STATE_CHECKED);
+          lv_obj_set_style_text_color(id(sweep_btn_l), lv_color_hex(on ? 0x04180C : 0x00C060), 0);
+          // 關掉時整組線隱藏;interval 那邊也不再更新端點,飛機輝度自然衰減回基底色
+          coastfx::set_static(!on);   // 沒有掃描線:不畫掃描線 / 扇形,海岸線全部用原色
+          id(sweep_switch).publish_state(on);
+
+  - id: wifi_cfg_watch         # #29 NETWORK 頁存了 Wi-Fi 之後:等連線結果再寫到狀態列
+    mode: restart
+    then:
+      - delay: 3s              # save_wifi_sta 之後舊連線還會報 connected 一下子,先等它斷
+      - wait_until:
+          condition:
+            lambda: 'return wificfg::target_up();'
+          timeout: 30s
+      - lambda: 'wificfg::report(id(cfg_status));'
+
+  - id: atc_panel_sync         # 右下面板同步:ATC 圖層面板、SYS 分頁列、亮度滑桿
+    mode: single
+    then:
+      - lambda: |-
+          // 圖層設定只在 SYS 的 ATC CONF 分頁;閒置畫面一律天氣/航班(原始行為)
+          bool tab_mode = id(info_on);
+          bool show = tab_mode && id(sys_tab) == 1;
+          if (show) lv_obj_clear_flag(id(atc_panel), LV_OBJ_FLAG_HIDDEN);
+          else      lv_obj_add_flag(id(atc_panel), LV_OBJ_FLAG_HIDDEN);
+          // 機型規格面板:只在「有選機、且不在系統資訊」時才可能出現,
+          // 三個覆蓋層(atc_panel / sys_tabbar / spec_panel)一律在這裡決定,不各自為政
+          bool spec = id(spec_on) && !tab_mode && !id(sel_cs_g).empty();
+          if (!spec) id(spec_on) = false;
+          if (spec) lv_obj_clear_flag(id(spec_panel), LV_OBJ_FLAG_HIDDEN);
+          else      lv_obj_add_flag(id(spec_panel), LV_OBJ_FLAG_HIDDEN);
+          // 徽章按下時反白,當作按鈕的按下狀態
+          lv_obj_set_style_bg_color(id(sel_type_l), lv_color_hex(spec ? 0xFFEE00 : 0x00C060), 0);
+          lv_obj_set_style_text_color(id(sel_type_l), lv_color_hex(spec ? 0x181400 : 0x04180C), 0);
+          // 分頁列與分頁鈕高亮(amber 航管配色)
+          if (tab_mode) {
+            lv_obj_clear_flag(id(sys_tabbar), LV_OBJ_FLAG_HIDDEN);
+            bool t1 = id(sys_tab) == 1;
+            lv_obj_set_style_bg_color((lv_obj_t *) id(tab_sys_btn), lv_color_hex(t1 ? 0x040C08 : 0xE8A020), 0);
+            lv_obj_set_style_text_color(id(tab_sys_l), lv_color_hex(t1 ? 0xE8A020 : 0x201200), 0);
+            lv_obj_set_style_bg_color((lv_obj_t *) id(tab_atc_btn), lv_color_hex(t1 ? 0xE8A020 : 0x040C08), 0);
+            lv_obj_set_style_text_color(id(tab_atc_l), lv_color_hex(t1 ? 0x201200 : 0xE8A020), 0);
+          } else {
+            lv_obj_add_flag(id(sys_tabbar), LV_OBJ_FLAG_HIDDEN);
+          }
+          // #22 列表模式:三個覆蓋層一律收起;SYS 開著時藏把手(分頁列會壓到它)
+          if (id(list_on)) {
+            lv_obj_add_flag(id(atc_panel), LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(id(spec_panel), LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(id(sys_tabbar), LV_OBJ_FLAG_HIDDEN);
+          }
+          if (tab_mode) lv_obj_add_flag((lv_obj_t *) id(list_handle), LV_OBJ_FLAG_HIDDEN);
+          else          lv_obj_clear_flag((lv_obj_t *) id(list_handle), LV_OBJ_FLAG_HIDDEN);
+      - if:
+          condition:
+            lambda: 'return id(info_on) && id(sys_tab) != 1;'   # #34 BRT 只在 SYS 分頁;ATC CONF 分頁讓位給 FLT LABEL
+          then:
+            - lvgl.widget.show: bl_slider
+            - lvgl.widget.show: brt_l
+          else:
+            - lvgl.widget.hide: bl_slider
+            - lvgl.widget.hide: brt_l
+
+
+  - id: echo_refresh           # 回波:背景查最新圖層資訊
+    mode: single
+    then:
+      - lambda: |-
+          radar_bg::request_echo(id(home_lat).state, id(home_lon).state,
+                                 id(radar_range).state);
+
+  - id: rebuild_base           # 底圖重建:快取的底色+輪廓 → 預混合回波 → 距離環/十字線
+    mode: single
+    then:
+      - lambda: |-
+          radar_rebuild_base((lv_obj_t *) id(base_canvas), id(home_lat).state,
+                             id(home_lon).state, id(radar_range).state,
+                             id(map_on), id(echo_on),
+                             atc_layer_mask(id(atc_on), id(atc_asp_on), id(atc_rwy_on), id(atc_apt_on), id(atc_fix_on)));
+
+  # 鬧鐘 i 到點:把該組的喇叭與聲音(PLAN_ALARM.md)解析進 ring_*,貪睡重響也沿用。
+  # 退回 DEFAULT:MUSIC 沒選曲目、VOICE 沒設 TTS 引擎、喇叭是板載喇叭(只會 rtttl)
+  # test = 設定頁的 TEST:同樣解析,但只發聲一次、不開響鈴面板(STOP = hush_alarm)
+  - id: alarm_arm
+    mode: single
+    parameters:
+      i: int
+      test: bool
+    then:
+      - lambda: |-
+          if (i < 0 || i >= alarmui::g_n) return;
+          const alarmui::Cfg &c = alarmui::g_cfg[i];
+          // 該組鬧鐘的專屬喇叭,留空 → 預設喇叭
+          id(ring_spk) = c.spk.empty() ? id(alarm_speaker).state : c.spk;
+          int kind = c.sound;
+          const std::string &media = c.media;
+          if (alarmpk::is_local_spk(id(ring_spk)) ||
+              (kind == alarmpk::SND_MUSIC && media.empty()) ||
+              (kind == alarmpk::SND_VOICE && id(tts_engine).state.empty()))
+            kind = alarmpk::SND_DEFAULT;
+          id(ring_kind) = kind;
+          id(ring_media) = kind == alarmpk::SND_MUSIC ? media : std::string();
+          id(ring_mtype) = kind == alarmpk::SND_MUSIC ? alarmui::media_type(c) : "music";
+          id(ring_voice) = c.voice;
+          static const char *K[3] = { "DEFAULT", "MUSIC", "VOICE" };
+          ESP_LOGI("alarm", "alarm %d %s -> %s, %s", i, test ? "test" : "fired", id(ring_spk).c_str(), K[kind]);
+          if (!test) {
+            alarmui::g_ring = i;
+            alarmui::g_snooze = false;
+            alarmui::changed();
+          }
+      - if:
+          condition:
+            lambda: 'return test;'
+          then:
+            - script.execute: fire_alarm
+          else:
+            - script.execute: start_alarm
+
+  - id: start_alarm            # 開始響鈴:亮背光、顯示面板、發聲
+    mode: single
+    then:
+      - lambda: |-
+          id(alarm_ringing) = true;
+          if (!id(backlight).current_values.is_on()) {
+            auto c = id(backlight).turn_on(); c.perform();
+          }
+          lv_obj_clear_flag((lv_obj_t *) id(alarm_overlay), LV_OBJ_FLAG_HIDDEN);
+      - lambda: 'id(ring_last_ms) = millis();'
+      - lvgl.page.show: main_page
+      - script.execute: fire_alarm
+
+  - id: stop_alarm             # 關閉鬧鐘:停聲、收面板、清貪睡
+    mode: single
+    then:
+      - lambda: |-
+          id(alarm_ringing) = false;
+          id(snooze_at) = 0;
+          lv_obj_add_flag((lv_obj_t *) id(alarm_overlay), LV_OBJ_FLAG_HIDDEN);
+          alarmui::g_ring = -1;
+          alarmui::g_snooze = false;
+          alarmui::changed();
+      - script.execute: hush_alarm
+
+  - id: snooze_alarm           # 貪睡:停聲、收面板、9 分鐘後再響
+    mode: single
+    then:
+      - lambda: |-
+          id(alarm_ringing) = false;
+          auto t = id(rtc_time).now();
+          if (t.is_valid()) id(snooze_at) = (uint32_t) t.timestamp + 540;   // 9 分鐘
+          lv_obj_add_flag((lv_obj_t *) id(alarm_overlay), LV_OBJ_FLAG_HIDDEN);
+          alarmui::g_snooze = true;
+          alarmui::changed();
+      - script.execute: hush_alarm
+
+  # 發聲/停聲都看目標是不是板載喇叭:是 → 走 board 套件的 local_ring_*(rtttl),
+  # 否則 → 走 HA(需在 HA 裝置頁允許執行動作):VOICE = tts.speak,其餘 = media_player.play_media。
+  - id: fire_alarm             # 觸發響鈴(聲音由 alarm_arm 解析在 ring_*)
+    mode: single
+    then:
+      - if:
+          condition:
+            lambda: 'return alarmpk::is_local_spk(id(ring_spk).empty() ? id(alarm_speaker).state : id(ring_spk));'
+          then:
+            - script.execute: local_ring_start
+          else:
+            - if:
+                condition:
+                  lambda: 'return id(ring_kind) == alarmpk::SND_VOICE;'
+                then:
+                  - lambda: |-
+                      // 每次重播都重組:時間、天氣、航班數是當下的
+                      auto t = id(rtc_time).now();
+                      const std::string &lang = id(tts_lang).state;
+                      bool zh = lang.size() >= 2 && tolower(lang[0]) == 'z' && tolower(lang[1]) == 'h';
+                      std::vector<alarmpk::SpokenReading> rs;
+                      for (int k = shub::HA1; k <= shub::HA4; k++) {   // HA 感測器照 HA 給的單位念
+                        const shub::Reading &r = shub::g_rd[k];
+                        if (r.registered && !std::isnan(r.value)) rs.push_back({r.name, r.unit, r.value, r.decimals});
+                      }
+                      const bool imp = id(units_imperial);
+                      const float temp = imp ? radar_bg::g_wx.temp * 1.8f + 32.0f : radar_bg::g_wx.temp;
+                      id(ring_msg) = alarmpk::voice_msg(zh, id(ring_voice), t.is_valid() ? t.hour : 0,
+                                                        t.is_valid() ? t.minute : 0, radar_bg::g_wx_valid, temp,
+                                                        radar_bg::g_wx.hum, imp, rs, (int) id(ac_lat).size());
+                      ESP_LOGI("alarm", "tts.speak %s -> %s: %s", id(tts_engine).state.c_str(),
+                               (id(ring_spk).empty() ? id(alarm_speaker).state : id(ring_spk)).c_str(),
+                               id(ring_msg).c_str());
+                  - if:
+                      condition:
+                        lambda: 'return !id(tts_lang).state.empty();'
+                      then:
+                        - homeassistant.action:
+                            action: tts.speak
+                            data:
+                              entity_id: !lambda 'return id(tts_engine).state;'
+                              media_player_entity_id: !lambda 'return id(ring_spk).empty() ? id(alarm_speaker).state : id(ring_spk);'
+                              message: !lambda 'return id(ring_msg);'
+                              language: !lambda 'return id(tts_lang).state;'
+                      else:   # 語言留空:不帶 language,用引擎預設(帶空字串 HA 會回語言不支援)
+                        - homeassistant.action:
+                            action: tts.speak
+                            data:
+                              entity_id: !lambda 'return id(tts_engine).state;'
+                              media_player_entity_id: !lambda 'return id(ring_spk).empty() ? id(alarm_speaker).state : id(ring_spk);'
+                              message: !lambda 'return id(ring_msg);'
+                else:
+                  - lambda: |-
+                      ESP_LOGI("alarm", "play_media %s (%s) -> %s",
+                               (id(ring_kind) == alarmpk::SND_MUSIC ? id(ring_media) : id(alarm_media).state).c_str(),
+                               id(ring_mtype).empty() ? "music" : id(ring_mtype).c_str(),
+                               (id(ring_spk).empty() ? id(alarm_speaker).state : id(ring_spk)).c_str());
+                  - homeassistant.action:
+                      action: media_player.play_media
+                      data:
+                        entity_id: !lambda 'return id(ring_spk).empty() ? id(alarm_speaker).state : id(ring_spk);'
+                        # DEFAULT 讀當下的 Alarm Sound URL(跟以前一樣,改了馬上生效)
+                        media_content_id: !lambda 'return id(ring_kind) == alarmpk::SND_MUSIC ? id(ring_media) : id(alarm_media).state;'
+                        media_content_type: !lambda 'return id(ring_mtype).empty() ? std::string("music") : id(ring_mtype);'
+
+  - id: hush_alarm             # 停止響鈴(DISMISS/SNOOZE 共用)
+    mode: single
+    then:
+      - if:
+          condition:
+            lambda: 'return alarmpk::is_local_spk(id(ring_spk).empty() ? id(alarm_speaker).state : id(ring_spk));'
+          then:
+            - script.execute: local_ring_stop
+          else:
+            - homeassistant.action:
+                action: media_player.media_stop
+                data:
+                  entity_id: !lambda 'return id(ring_spk).empty() ? id(alarm_speaker).state : id(ring_spk);'
+
+  - id: alarm_sync             # 網頁 / HA 也能改的鬧鐘設定 → alarm_ui.h;沒變就不重畫
+    mode: single
+    then:
+      - lambda: |-
+          alarmui::sync(id(alarm_speaker).state, id(tts_engine).state, !secrets::ha_token.empty(),
+                        RADAR_LOCAL_SPK != 0);
+
+# ---- 掃描線開關(網頁版):與設定頁 RADAR SWEEP 按鈕是同一個設定(#21)----
+# 真正存 NVS 的是 sweep_on(globals),這裡只是鏡像,所以不設 restore_mode 還原。
+switch:
+  - platform: template        # #24 時鐘頁大時鐘模式(點時鐘也會切換)
+    name: Large Clock
+    id: shub_big_sw
+    entity_category: config
+    restore_mode: DISABLED      # 狀態存在 shub_big
+    lambda: 'return id(shub_big);'
+    turn_on_action:
+      - lambda: 'id(shub_big) = true; shub::set_big(true);'
+      - script.execute: shub_refresh
+    turn_off_action:
+      - lambda: 'id(shub_big) = false; shub::set_big(false);'
+      - script.execute: shub_refresh
+  - platform: template
+    name: Radar Sweep
+    id: sweep_switch
+    entity_category: config
+    restore_mode: DISABLED
+    lambda: return id(sweep_on);
+    turn_on_action:
+      - lambda: id(sweep_on) = true;
+      - script.execute: sweep_apply
+    turn_off_action:
+      - lambda: id(sweep_on) = false;
+      - script.execute: sweep_apply
+
+sensor:
+  - platform: wifi_signal
+    id: wifi_rssi_sensor        # 電腦模擬器(sim/board_sdl.yaml)靠這個 id 把它拿掉
+    name: WiFi Signal
+    update_interval: 60s
+  - platform: uptime
+    name: Uptime
+  # #24 I2C 本地感測器(沒偵測到就是 unknown)
+  - platform: template
+    name: Indoor Temperature
+    unit_of_measurement: "°C"
+    device_class: temperature
+    accuracy_decimals: 1
+    update_interval: 60s
+    lambda: 'return isens::value(shub::IN_T);'
+  - platform: template
+    name: Indoor Humidity
+    unit_of_measurement: "%"
+    device_class: humidity
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: 'return isens::value(shub::IN_H);'
+  - platform: template
+    name: Indoor Pressure
+    unit_of_measurement: "hPa"
+    device_class: atmospheric_pressure
+    accuracy_decimals: 1
+    update_interval: 60s
+    lambda: 'return isens::value(shub::PRES);'
+  - platform: template
+    name: Indoor CO2
+    unit_of_measurement: "ppm"
+    device_class: carbon_dioxide
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: 'return isens::value(shub::CO2);'
+
+text_sensor:
+  # #18 預設地點一覽(網頁 select 只顯示 1..6,名稱看這裡)
+  - platform: template
+    name: Location Presets
+    id: preset_list_ts
+    entity_category: config
+  # 時鐘頁 CTRL 診斷:HA 回報的原始屬性 / 最後一次服務呼叫(使用者回報問題時看這兩個)
+  - platform: template
+    name: Control States
+    id: ctl_raw_ts
+    entity_category: diagnostic
+  - platform: template
+    name: Control Last Call
+    id: ctl_call_ts
+    entity_category: diagnostic
+  - platform: template
+    name: I2C Sensors
+    update_interval: 60s
+    lambda: 'return isens::g_found;'
+
+button:
+  - platform: restart
+    name: Restart
+  # 從 HA / 網頁截圖:跟三指下滑同一個流程(存 TF 卡 + :8081/screenshot.bmp + 發 HA 事件)
+  - platform: template
+    name: Screenshot
+    icon: mdi:monitor-screenshot
+    on_press:
+      - script.execute: take_screenshot
+
+interval:
+  # 抓取節拍器:每秒 +1,到達 Poll Interval 且條件允許就抓一次
+  - interval: 1s
+    then:
+      - lambda: |-
+          // 網頁的 Screen 選單跟著目前頁面走(螢幕上點時鐘 / RADAR 切換時)
+          {
+            static int last_scr = -1;
+            lv_obj_t *s = lv_scr_act();
+            int cur = s == id(clock_page)->obj ? 1 : (s == id(main_page)->obj ? 0 : -1);
+            if (cur >= 0 && cur != last_scr) {
+              last_scr = cur;
+              id(screen_sel)->publish_state((size_t) cur);
+            }
+          }
+      - lambda: |-
+          // i 鈕開啟中 → 每秒刷新系統資訊(RAM/PSRAM/運行時間會變)
+          if (id(info_on)) id(show_sysinfo).execute();
+          // #22 列表模式 → 每秒重排 strip(距離、高度會變)
+          if (id(list_on)) id(strips_update).execute();
+          // 工具列每秒置頂一次:航班 mark 顯隱/set_pos 後偶發搶上層,SYS 就點不到
+          // 最上面是鬧鐘響鈴覆蓋層(要壓過工具列),其次才是工具列
+          {
+            lv_obj_t *tb[] = {
+              (lv_obj_t *) id(map_btn), (lv_obj_t *) id(echo_btn),
+              (lv_obj_t *) id(atc_btn), (lv_obj_t *) id(pwr_btn),
+              (lv_obj_t *) id(info_btn), (lv_obj_t *) id(alarm_overlay),
+            };
+            // move_foreground 每次都會 invalidate 整個 main_page(等於全螢幕重繪),
+            // 所以只有順序真的被打亂時才重排(P4 上原本每秒整屏重畫 5 次、一幀 100ms+)
+            bool top = true;
+            for (int k = 0; k < 6; k++)
+              if (!tb[k] || lv_obj_get_child(lv_obj_get_parent(tb[k]), k - 6) != tb[k]) { top = false; break; }
+            if (!top) {
+              for (auto *b : tb) {
+                if (b) lv_obj_move_foreground(b);
+              }
+            }
+          }
+          // 響鈴中重播,直到使用者按 DISMISS:DEFAULT 每 15 秒、VOICE 每 60 秒;
+          // MUSIC 可能是整首歌或電台,不能定時從頭播 → 每 15 秒問 HA 喇叭還在不在播,停了才重播
+          if (id(alarm_ringing)) {
+            const int kind = id(ring_kind);
+            const uint32_t itv = kind == alarmpk::SND_VOICE ? 60000 : 15000;
+            if (kind != alarmpk::SND_MUSIC && millis() - id(ring_last_ms) >= itv) {
+              id(ring_last_ms) = millis();
+              id(fire_alarm).execute();
+            } else if (kind == alarmpk::SND_MUSIC && !secrets::ha_token.empty() &&
+                       millis() - id(ring_last_ms) >= 10000 && millis() - id(spk_poll_ms) >= itv) {
+              id(spk_poll_ms) = millis();
+              std::string url = id(ha_url).state;
+              if (url.empty()) url = "http://homeassistant.local:8123";
+              radar_bg::request_spk_state(url, secrets::ha_token,
+                                          id(ring_spk).empty() ? id(alarm_speaker).state : id(ring_spk));
+            }
+          }
+          if (radar_bg::g_spk_state_ready) {
+            xSemaphoreTake(radar_bg::mtx(), portMAX_DELAY);
+            radar_bg::g_spk_state_ready = false;
+            std::string ss = radar_bg::g_spk_state;
+            xSemaphoreGive(radar_bg::mtx());
+            // 查不到(空字串)就不動作,避免 HA 斷線時一直重送
+            if (id(alarm_ringing) && id(ring_kind) == alarmpk::SND_MUSIC && !ss.empty() &&
+                ss != "playing" && ss != "buffering") {
+              ESP_LOGI("alarm", "speaker %s -> replay", ss.c_str());
+              id(ring_last_ms) = millis();
+              id(fire_alarm).execute();
+            }
+          }
+          // 貪睡到期 → 重新響
+          if (id(snooze_at) > 0 && !id(alarm_ringing)) {
+            auto t = id(rtc_time).now();
+            if (t.is_valid() && (uint32_t) t.timestamp >= id(snooze_at)) {
+              id(snooze_at) = 0;
+              alarmui::g_snooze = false;
+              alarmui::changed();
+              id(start_alarm).execute();
+            }
+          }
+          id(poll_tick) += 1;
+          bool creds = !id(opensky_client_id).state.empty() &&
+                       !secrets::os_secret.empty();
+          if (id(data_src) == 0 && !creds) {   // 免費來源不需憑證,擋門只對 OpenSky
+            lv_label_set_text(id(status_label), "SET OPENSKY CREDENTIALS");
+            return;
+          }
+          // OpenSky 失敗冷卻中(bg task 走免費來源)→ 節奏也切到免費來源的間隔
+          bool cooling = radar_bg::up_s() < radar_bg::g_os_cooldown_until;
+          int itv = radar_bg::effective_poll_s(id(data_src),
+                                              (int) id(poll_interval).state,
+                                              (int) id(poll_interval_alt).state,
+                                              cooling);
+          // 手選的免費來源因每日額度用完或 403 而暫停時會改抓 adsb.fi(do_states);
+          // adsb.fi 也在冷卻才在狀態列說明何時恢復,不然畫面只是沒有飛機
+          {
+            static char last_lim[32] = "";
+            static const char *const NM[] = {"", "A.LIVE", "ADSB.LOL", "ADSB.FI"};
+            const int fs = id(data_src);
+            const bool fi_ok = fs != 3 && radar_bg::up_s() >= radar_bg::g_v2_cooldown_until[3];
+            const uint32_t left = (fs >= 1 && fs <= 3 && !fi_ok) ? radar_bg::v2_hold_left(fs) : 0;
+            if (left > 0) {
+              char lb[32];
+              auto t = id(rtc_time).now();
+              if (radar_bg::g_v2_why[fs] == 2) {
+                snprintf(lb, sizeof(lb), "%s REFUSED (403)", NM[fs]);
+              } else if (t.is_valid()) {
+                const uint32_t s = t.hour * 3600 + t.minute * 60 + t.second + left + 59;
+                snprintf(lb, sizeof(lb), "%s LIMIT TIL %02u:%02u", NM[fs],
+                         (unsigned) (s / 3600 % 24), (unsigned) (s / 60 % 60));
+              } else {
+                snprintf(lb, sizeof(lb), "%s LIMIT %uMIN", NM[fs], (unsigned) ((left + 59) / 60));
+              }
+              if (strcmp(lb, last_lim) != 0) {
+                strcpy(last_lim, lb);
+                lv_label_set_text(id(status_label), lb);
+              }
+            } else {
+              last_lim[0] = 0;
+            }
+          }
+          if (id(poll_tick) >= itv) {
+            if (wifi::global_wifi_component->is_connected() &&
+                (id(backlight).current_values.is_on() || id(poll_when_off))) {   // 背光關=暫停抓取(可設定例外)
+              id(poll_tick) = 0;
+              id(fetch_flights).execute();
+            }
+          }
+      # 收背景 task 的結果(非阻塞)
+      - lambda: |-
+          if (radar_bg::g_auth_fail) {
+            radar_bg::g_auth_fail = false;
+            lv_label_set_text(id(status_label), "OPENSKY AUTH FAIL - USING FALLBACK");
+          }
+          static bool echo_init = false;
+          if (!echo_init && id(echo_on) && millis() > 8000 &&
+              wifi::global_wifi_component->is_connected()) {
+            echo_init = true;
+            id(echo_refresh).execute();
+          }
+          // 回波請求被丟掉(佇列滿/中繼資料抓失敗)→ 隔 g_echo_wait 重排一次(平常 5 秒),直到成功為止
+          static uint32_t echo_retry_ms = 0;
+          if (radar_bg::g_echo_retry && id(echo_on) && millis() - echo_retry_ms > radar_bg::g_echo_wait &&
+              wifi::global_wifi_component->is_connected()) {
+            echo_retry_ms = millis();
+            radar_bg::g_echo_retry = false;
+            id(echo_refresh).execute();
+          }
+          if (radar_bg::echo_take()) {
+            if (id(echo_on))
+              id(rebuild_base).execute();   // 新幀預混合進底圖,一次算完
+          }
+          // ---- 地圖圖磚:需要時下載一次,完成後由主迴圈載入 ----
+          // 觸發條件刻意保守,避免變成重試迴圈把流量燒掉(見 PLAN_MAPTILES.md):
+          // 連上網之後,只有「目前沒有地圖」或「座標/半徑已經離存起來的那份太遠」
+          // 才抓。maps_key 記下上次請求的參數,同一組不重複請求。
+          if (millis() > 10000 && wifi::global_wifi_component->is_connected() &&
+              !radar_bg::g_maps_busy) {
+            const int lv = radar_bg::maps_level_for(id(radar_range).state);
+            // 0.5 度約 55 km:小幅移動不必重抓,格子是 10 度寬,綽綽有餘。
+            char key[48];
+            snprintf(key, sizeof(key), "%.1f,%.1f,L%d",
+                     id(home_lat).state, id(home_lon).state, lv);
+            // maps_key 只在「成功之後」才記起來。實機上第一次開機還在 captive
+            // portal(is_connected() 在 AP 模式也成立),抓一定失敗;先前是送出
+            // 請求就把 key 寫掉,於是連上網之後再也不會重試,地圖永遠是空的。
+            // 失敗只更新 maps_try_ms,5 分鐘後再試一次 —— 有節流但不會放棄。
+            if (id(maps_key) != key &&
+                (id(maps_try_ms) == 0 || millis() - id(maps_try_ms) > 300000)) {
+              id(maps_try_ms) = millis();
+              id(maps_key_try) = key;
+              // 佇列滿沒排進去:不算嘗試,下一輪再送
+              if (!radar_bg::request_maps(id(home_lat).state, id(home_lon).state,
+                                          id(radar_range).state))
+                id(maps_try_ms) = 0;
+            }
+            // 一格都沒抓到(多半是剛連上網或熱點模式):1 分鐘後重試,不等 5 分鐘
+            if (radar_bg::g_maps_retry) {
+              radar_bg::g_maps_retry = false;
+              id(maps_try_ms) = millis() - 240000;
+            }
+          }
+          // 下載中在 INITIALIZING 下面那行顯示進度。分母是格數不是位元組(見
+          // radar_fetch.h 的說明);沒選航班時才寫,否則會蓋掉航線顯示。
+          {
+            static bool was_busy = false;
+            const bool busy = radar_bg::g_maps_busy;
+            if (busy && id(sel_cs_g).empty()) {
+              char m[48];
+              snprintf(m, sizeof(m), "DOWNLOADING MAP %d/%d  %u KB",
+                       radar_bg::g_maps_progress, radar_bg::g_maps_total,
+                       (unsigned) (radar_bg::g_maps_bytes / 1024));
+              lv_label_set_text(id(sel_route_l), m);
+            } else if (was_busy && !busy && id(sel_cs_g).empty()) {
+              lv_label_set_text(id(sel_route_l), "");   // 抓完就清掉
+            }
+            was_busy = busy;
+          }
+          if (radar_bg::g_maps_ready) {
+            xSemaphoreTake(radar_bg::mtx(), portMAX_DELAY);
+            radar_bg::g_maps_ready = false;
+            xSemaphoreGive(radar_bg::mtx());
+            // 只有成功才算數。缺格:先顯示抓到的部分,5 分鐘後重抓補齊;
+            // 每次開機最多補 3 次,避免某格一直失敗時無限重抓燒流量
+            static int part_tries = 0;
+            if (!radar_bg::g_maps_partial || ++part_tries >= 3) id(maps_key) = id(maps_key_try);
+            // 載入在主迴圈做,不在背景 task —— 繪製程式碼直接讀 maptiles 的
+            // vector,在 task 裡改會與繪製打架。
+            maptiles::load_from_partition();
+            id(rebuild_base).execute();   // generation 已變,快取自然失效
+          }
+          if (secrets::g_resave) {   // 網頁送來的字串帶著遮罩 → 快閃裡改回真值
+            secrets::g_resave = false;
+            secrets::save(id(ha_token), secrets::ha_saved);
+            secrets::save(id(opensky_client_secret), secrets::os_secret);
+          }
+          if (secrets::g_bind_save) secrets::bind_store();
+          if (webpw::g_resave) {
+            webpw::g_resave = false;
+            secrets::save(id(web_password), webpw::pw);
+          }
+          if (webpw::g_clear) {
+            webpw::g_clear = false;
+            secrets::save(id(web_password), std::string());
+            lv_label_set_text(id(status_label), "WEB PASSWORD CLEARED");
+          }
+          webpw::tick();
+          if (secrets::g_changed) {   // token 可用 / 停用:控制卡片、感測器、鬧鐘的提示馬上換
+            secrets::g_changed = false;
+            id(ctl_poll).execute();
+            id(shub_refresh).execute();
+            id(alarm_sync).execute();
+          }
+          if (!radar_bg::g_route_want.empty()) radar_bg::request_route(id(sel_cs_g));   // 上次佇列滿沒排進去
+          if (radar_bg::g_route_ready) {
+            xSemaphoreTake(radar_bg::mtx(), portMAX_DELAY);
+            radar_bg::g_route_ready = false;
+            id(sel_route_g) = radar_bg::g_route;   // #22 選中 strip 的第 3 行用
+            if (!id(info_on))
+              lv_label_set_text(id(sel_route_l), radar_bg::g_route.c_str());
+            xSemaphoreGive(radar_bg::mtx());
+          }
+          // 在地天氣:開機 8 秒後首抓,之後每 10 分鐘;座標變更時 wx_last_ms 歸零強制重抓
+          // 失敗(連線失敗/佇列滿)→ 把上次時間往回撥,1 分鐘後重抓,不必乾等 10 分鐘(#23)
+          if (radar_bg::g_wx_retry) {
+            radar_bg::g_wx_retry = false;
+            id(wx_last_ms) = millis() - 540000;
+          }
+          if (millis() > 8000 && wifi::global_wifi_component->is_connected() &&
+              (id(wx_last_ms) == 0 || millis() - id(wx_last_ms) > 600000)) {
+            id(wx_last_ms) = millis();
+            radar_bg::request_weather(id(home_lat).state, id(home_lon).state);
+          }
+          // 時區 AUTO:每次天氣更新都帶回座標所在時區;有變才寫 NVS,選 AUTO 時才套用
+          if (radar_bg::g_tz_ready) {
+            xSemaphoreTake(radar_bg::mtx(), portMAX_DELAY);
+            radar_bg::g_tz_ready = false;
+            std::string tz = radar_bg::g_tz_new;
+            xSemaphoreGive(radar_bg::mtx());
+            if (tz != radar_bg::g_tz_auto) {
+              radar_bg::g_tz_auto = tz;
+              id(tz_auto) = tz;
+              if (id(tz_sel) == TZ_AUTO)
+                compat::set_timezone(radar_bg::tz_posix(TZ_AUTO));
+            }
+          }
+          if (radar_bg::g_wx_ready) {
+            xSemaphoreTake(radar_bg::mtx(), portMAX_DELAY);
+            radar_bg::g_wx_ready = false;
+            float wt = radar_bg::g_wx.temp, wh = radar_bg::g_wx.hum, wp = radar_bg::g_wx.pres;
+            xSemaphoreGive(radar_bg::mtx());
+            shub::set(shub::OUT_T, wt);   // #24 時鐘頁 OUTDOOR 卡片
+            shub::set(shub::OUT_H, wh);
+            shub::set(shub::OUT_P, wp);
+            if (id(sel_cs_g).empty())
+              id(show_weather).execute();
+          }
+          // #24 HA 感測器清單(齒輪 → HA SENSORS)
+          if (radar_bg::g_ha_list_ready) {
+            xSemaphoreTake(radar_bg::mtx(), portMAX_DELAY);
+            radar_bg::g_ha_list_ready = false;
+            std::string raw = radar_bg::g_ha_list;
+            int st3 = radar_bg::g_ha_list_status;
+            xSemaphoreGive(radar_bg::mtx());
+            shub::show_ha_list(raw, st3);
+          }
+          // #24 HA 感測器數值 → HA 1~4
+          if (radar_bg::g_ha_vals_ready) {
+            xSemaphoreTake(radar_bg::mtx(), portMAX_DELAY);
+            radar_bg::g_ha_vals_ready = false;
+            std::string raw = radar_bg::g_ha_vals;
+            xSemaphoreGive(radar_bg::mtx());
+            std::string E[4] = { id(ha_sens0).state, id(ha_sens1).state, id(ha_sens2).state, id(ha_sens3).state };
+            for (auto &h : shub::parse_ha(raw)) {
+              for (int k = 0; k < 4; k++) {
+                if (E[k] != h.id) continue;
+                shub::describe((shub::Key) (shub::HA1 + k), h.name.c_str(), "HA", h.unit.c_str(),
+                               shub::decimals_of(h.state));
+                char *end = nullptr;
+                float v = strtof(h.state.c_str(), &end);
+                if (end && end != h.state.c_str() && *end == 0) shub::set((shub::Key) (shub::HA1 + k), v);
+              }
+            }
+          }
+          // 時鐘頁 CTRL:控制實體清單(挑選中)與狀態
+          if (radar_bg::g_ctl_list_ready) {
+            xSemaphoreTake(radar_bg::mtx(), portMAX_DELAY);
+            radar_bg::g_ctl_list_ready = false;
+            std::string raw = radar_bg::g_ctl_list;
+            int st4 = radar_bg::g_ctl_list_status;
+            xSemaphoreGive(radar_bg::mtx());
+            ctrl::show_list(raw, st4);
+          }
+          if (radar_bg::g_ctl_states_ready) {
+            xSemaphoreTake(radar_bg::mtx(), portMAX_DELAY);
+            radar_bg::g_ctl_states_ready = false;
+            std::string raw = radar_bg::g_ctl_states;
+            xSemaphoreGive(radar_bg::mtx());
+            ctrl::apply(raw);
+            if (id(ctl_raw_ts).state != raw) id(ctl_raw_ts).publish_state(raw);
+          }
+          if (radar_bg::g_ctl_calls_ready) {
+            xSemaphoreTake(radar_bg::mtx(), portMAX_DELAY);
+            radar_bg::g_ctl_calls_ready = false;
+            auto calls = std::move(radar_bg::g_ctl_calls);
+            radar_bg::g_ctl_calls.clear();
+            xSemaphoreGive(radar_bg::mtx());
+            for (auto &c : calls) ctrl::call_done(c.first, c.second);
+            if (!calls.empty()) id(ctl_call_ts).publish_state(ctrl::g_call_dbg);
+          }
+          // 喇叭掃描結果 / 媒體庫一層 / TTS 引擎清單 → 鬧鐘設定頁(alarm_ui.h)
+          if (radar_bg::g_speakers_ready) {
+            xSemaphoreTake(radar_bg::mtx(), portMAX_DELAY);
+            radar_bg::g_speakers_ready = false;
+            std::string raw = radar_bg::g_speakers;
+            int st2 = radar_bg::g_spk_status;
+            xSemaphoreGive(radar_bg::mtx());
+            alarmui::on_speakers(raw, st2);
+          }
+          if (radar_bg::g_browse_ready) {
+            xSemaphoreTake(radar_bg::mtx(), portMAX_DELAY);
+            radar_bg::g_browse_ready = false;
+            std::vector<alarmui::Item> items;
+            items.reserve(radar_bg::g_browse.size());
+            for (auto &m : radar_bg::g_browse) {
+              alarmui::Item it;
+              it.title = m.title; it.cls = m.cls; it.id = m.id; it.type = m.type;
+              it.play = m.play; it.expand = m.expand;
+              items.push_back(std::move(it));
+            }
+            std::string title = radar_bg::g_browse_title, req = radar_bg::g_browse_req;
+            int more = radar_bg::g_browse_more, st3 = radar_bg::g_browse_status;
+            xSemaphoreGive(radar_bg::mtx());
+            alarmui::on_browse(std::move(items), title, req, more, st3);
+          }
+          if (radar_bg::g_tts_ready) {
+            xSemaphoreTake(radar_bg::mtx(), portMAX_DELAY);
+            radar_bg::g_tts_ready = false;
+            std::string raw = radar_bg::g_tts_list;
+            int st4 = radar_bg::g_tts_status;
+            xSemaphoreGive(radar_bg::mtx());
+            alarmui::on_tts(raw, st4);
+          }
+          if (!radar_bg::g_states_ready) return;
+          xSemaphoreTake(radar_bg::mtx(), portMAX_DELAY);
+          int n = radar_bg::g_result.size();
+          // ATC 軌跡尾跡:資料被覆寫前,依呼號比對舊位置,推入 trail 歷史(0=最新,2=最舊)
+          if (id(trail_lat).size() != AC_SLOTS * 3) id(trail_lat).assign(AC_SLOTS * 3, NAN);
+          if (id(trail_lon).size() != AC_SLOTS * 3) id(trail_lon).assign(AC_SLOTS * 3, NAN);
+          if (id(trail_cs).size() != AC_SLOTS) id(trail_cs).assign(AC_SLOTS, "");
+          {
+            int lim = n < AC_SLOTS ? n : AC_SLOTS;
+            for (int j = 0; j < lim; j++) {
+              const std::string &cs = radar_bg::g_result[j].cs;
+              int base = j * 3;
+              if (id(trail_cs)[j] != cs) {   // 這格換機了:舊歷史屬於前任,全部作廢
+                id(trail_cs)[j] = cs;
+                for (int k = 0; k < 3; k++) { id(trail_lat)[base + k] = NAN; id(trail_lon)[base + k] = NAN; }
+              }
+              int oi = -1;
+              for (int k = 0; k < (int) id(ac_cs).size(); k++)
+                if (id(ac_cs)[k] == cs) { oi = k; break; }
+              if (oi < 0) continue;   // 新出現的機,還沒有歷史
+              id(trail_lat)[base + 2] = id(trail_lat)[base + 1];
+              id(trail_lon)[base + 2] = id(trail_lon)[base + 1];
+              id(trail_lat)[base + 1] = id(trail_lat)[base];
+              id(trail_lon)[base + 1] = id(trail_lon)[base];
+              id(trail_lat)[base] = id(ac_lat)[oi];
+              id(trail_lon)[base] = id(ac_lon)[oi];
+            }
+          }
+          id(ac_lat).clear(); id(ac_lon).clear(); id(ac_trk).clear();
+          id(ac_vel).clear(); id(ac_alt).clear(); id(ac_cs).clear(); id(ac_vr).clear();
+          id(ac_lc).clear(); id(ac_sq).clear(); id(ac_ty).clear();
+          id(ac_reg).clear(); id(ac_desc).clear(); id(ac_cat).clear(); id(ac_hex).clear();
+          for (auto &ac : radar_bg::g_result) {
+            id(ac_reg).push_back(ac.reg); id(ac_desc).push_back(ac.desc);
+            id(ac_cat).push_back(ac.cat); id(ac_hex).push_back(ac.hex);
+            id(ac_lat).push_back(ac.lat); id(ac_lon).push_back(ac.lon);
+            id(ac_trk).push_back(ac.trk); id(ac_vel).push_back(ac.vel);
+            id(ac_alt).push_back(ac.alt); id(ac_cs).push_back(ac.cs);
+            id(ac_vr).push_back(ac.vr); id(ac_lc).push_back(ac.lc);
+            id(ac_sq).push_back(ac.sq); id(ac_ty).push_back(ac.ty);
+            trk::add(ac.hex, ac.lat, ac.lon, millis());   // #22 完整航跡歷史
+          }
+          radar_bg::g_states_ready = false;
+          xSemaphoreGive(radar_bg::mtx());
+          id(fetch_ms) = millis();
+          // 選取中的飛機原本沒有呼號(#ICAO24),這次收到了:改跟著新名字,不要變成沒選
+          if (id(sel_cs_g).size() == 7 && id(sel_cs_g)[0] == '#') {
+            const uint32_t sh = (uint32_t) strtoul(id(sel_cs_g).c_str() + 1, nullptr, 16);
+            for (int i = 0; i < (int) id(ac_hex).size(); i++) {
+              if (id(ac_hex)[i] != sh || id(ac_cs)[i] == id(sel_cs_g)) continue;
+              id(sel_cs_g) = id(ac_cs)[i];
+              if (!id(info_on)) lv_label_set_text(id(sel_cs_l), id(sel_cs_g).c_str());
+              radar_bg::request_route(id(sel_cs_g));
+              break;
+            }
+          }
+          // 選取中航班的詳情刷新(系統資訊顯示中則不覆蓋)
+          if (!id(sel_cs_g).empty() && !id(info_on)) {
+            int si = -1;
+            for (int i = 0; i < n; i++)
+              if (id(ac_cs)[i] == id(sel_cs_g)) { si = i; break; }
+            char b2[48];
+            if (si >= 0) {
+              float lat0 = id(home_lat).state, lon0 = id(home_lon).state;
+              float coslat = cosf(lat0 * 3.14159265f / 180.0f);
+              float e2 = (id(ac_lon)[si] - lon0) * 111.320f * coslat;
+              float n2 = (id(ac_lat)[si] - lat0) * 110.574f;
+              float brg = atan2f(e2, n2) * 57.29578f;
+              if (brg < 0) brg += 360.0f;
+              snprintf(b2, sizeof(b2), id(units_imperial) ? "ALT %5.0f ft    FL %03.0f" : "ALT %5.0f m     FL %03.0f",
+                       id(ac_alt)[si] * (id(units_imperial) ? 3.2808f : 1.0f), id(ac_alt)[si] * 0.032808f);
+              lv_label_set_text(id(sel_l1), b2);
+              snprintf(b2, sizeof(b2), id(units_imperial) ? "SPD %5.0f mph   %3.0f kt" : "SPD %5.0f km/h  %3.0f kt",
+                       id(ac_vel)[si] * (id(units_imperial) ? 2.2369f : 3.6f), id(ac_vel)[si] * 1.9438f);
+              lv_label_set_text(id(sel_l2), b2);
+              snprintf(b2, sizeof(b2), id(units_imperial) ? "VS  %+5.0f fpm   TRK %03.0f"
+                                                          : "VS   %+02.1f m/s   TRK %03.0f",
+                       id(ac_vr)[si] * (id(units_imperial) ? 196.85f : 1.0f), id(ac_trk)[si]);
+              lv_label_set_text(id(sel_l3), b2);
+              snprintf(b2, sizeof(b2), id(units_imperial) ? "DIST %4.0f mi    BRG %03.0f" : "DIST %4.0f km    BRG %03.0f",
+                       sqrtf(e2 * e2 + n2 * n2) * (id(units_imperial) ? 0.6214f : 1.0f), brg);
+              lv_label_set_text(id(sel_l4), b2);
+              radar_sq_line(id(sel_l5), id(ac_sq)[si].c_str());
+              // 機型每輪都要重補:向量剛才被新的 states 重建過(OpenSky 來源為空)
+              radar_bg::type_fill(id(ac_ty)[si], id(ac_reg)[si], id(ac_desc)[si], id(ac_hex)[si]);
+              radar_type_badge(id(sel_type_l), id(ac_ty)[si].c_str());
+              // 規格面板開著就一併刷新:機型碼可能後補上來,單位也可能在設定頁被改過
+              if (id(spec_on))
+                radar_fill_spec(id(spec_img), id(spec_l0), id(spec_l1), id(spec_l2),
+                                id(spec_l3), id(spec_l4), id(spec_l5), id(spec_l6),
+                                id(spec_l7),
+                                id(ac_ty)[si].c_str(), id(ac_reg)[si].c_str(),
+                                id(ac_desc)[si].c_str(), id(ac_cat)[si].c_str(),
+                                id(ac_hex)[si], id(ac_cs)[si].c_str(),
+                                id(units_imperial));
+            } else {
+              id(spec_on) = false;   // 飛出範圍 → 徽章消失,規格面板不能留著沒法關
+              lv_obj_add_flag(id(spec_panel), LV_OBJ_FLAG_HIDDEN);
+              lv_label_set_text(id(sel_l1), "(out of range)");
+              lv_label_set_text(id(sel_l2), "");
+              lv_label_set_text(id(sel_l3), "");
+              lv_label_set_text(id(sel_l4), "");
+              lv_label_set_text(id(sel_l5), "");
+              radar_type_badge(id(sel_type_l), "");   // 隱藏機型徽章
+            lv_label_set_text(id(sel_l5), "");
+            }
+          }
+          char b[64];
+          // 免費來源(手選或 OpenSky fallback)時在狀態列標示資料出處
+          char stag[20] = "";
+          if (radar_bg::g_last_src > 0)
+            snprintf(stag, sizeof(stag), " [%s]",
+                     radar_bg::src_name(radar_bg::g_last_src));
+          auto t = id(rtc_time).now();
+          // 狀態列在 800x480 只有 ~26 個等寬字的寬度:原本的 "AC:n   UPD hh:mm:ss  [A.LIVE]"
+          // (29 字)會被螢幕右緣切掉,所以拿掉 UPD 與多餘空白(時間本身就看得懂)。
+          // AC 用裁切前的架數;畫面仍只畫 AC_SLOTS。
+          int n_ac = radar_bg::g_fetched_n;
+          if (t.is_valid())
+            snprintf(b, sizeof(b), "AC:%d  %02d:%02d:%02d%s", n_ac, t.hour, t.minute, t.second, stag);
+          else
+            snprintf(b, sizeof(b), "AC:%d%s", n_ac, stag);
+          lv_label_set_text(id(status_label), b);
+          static bool first_data = true;
+          if (first_data) {
+            first_data = false;
+            if (id(sel_cs_g).empty())
+              id(show_weather).execute();   // 未選機:面板顯示在地天氣
+          }
+      # 航班點外插移動(每秒,依航向+地速推算目前位置)
+      # #22 列表模式 → 每秒重排 strip(距離、高度會變);延後 300ms,避開上面航機更新那一輪重繪
+      - delay: 300ms
+      - lambda: 'if (id(list_on)) id(strips_update).execute();'
+  # 航班標記:每 250ms 一次、4 個相位輪流,每格每秒仍更新一次(PLAN_STAGGER.md)
+  - interval: 250ms
+    then:
+      - lambda: |-
+          lv_obj_t *marks[AC_SLOTS] = {
+            id(ac0), id(ac1), id(ac2), id(ac3), id(ac4), id(ac5), id(ac6), id(ac7),
+            id(ac8), id(ac9), id(ac10), id(ac11), id(ac12), id(ac13), id(ac14), id(ac15),
+            id(ac16), id(ac17), id(ac18), id(ac19), id(ac20), id(ac21), id(ac22), id(ac23),
+            id(ac24), id(ac25), id(ac26), id(ac27), id(ac28), id(ac29), id(ac30), id(ac31),
+            id(ac32), id(ac33), id(ac34), id(ac35), id(ac36), id(ac37), id(ac38), id(ac39)
+          };
+          lv_obj_t *imgs[AC_SLOTS] = {
+            (lv_obj_t *) id(ai0), (lv_obj_t *) id(ai1), (lv_obj_t *) id(ai2), (lv_obj_t *) id(ai3), (lv_obj_t *) id(ai4), (lv_obj_t *) id(ai5), (lv_obj_t *) id(ai6), (lv_obj_t *) id(ai7),
+            (lv_obj_t *) id(ai8), (lv_obj_t *) id(ai9), (lv_obj_t *) id(ai10), (lv_obj_t *) id(ai11), (lv_obj_t *) id(ai12), (lv_obj_t *) id(ai13), (lv_obj_t *) id(ai14), (lv_obj_t *) id(ai15),
+            (lv_obj_t *) id(ai16), (lv_obj_t *) id(ai17), (lv_obj_t *) id(ai18), (lv_obj_t *) id(ai19), (lv_obj_t *) id(ai20), (lv_obj_t *) id(ai21), (lv_obj_t *) id(ai22), (lv_obj_t *) id(ai23),
+            (lv_obj_t *) id(ai24), (lv_obj_t *) id(ai25), (lv_obj_t *) id(ai26), (lv_obj_t *) id(ai27), (lv_obj_t *) id(ai28), (lv_obj_t *) id(ai29), (lv_obj_t *) id(ai30), (lv_obj_t *) id(ai31),
+            (lv_obj_t *) id(ai32), (lv_obj_t *) id(ai33), (lv_obj_t *) id(ai34), (lv_obj_t *) id(ai35), (lv_obj_t *) id(ai36), (lv_obj_t *) id(ai37), (lv_obj_t *) id(ai38), (lv_obj_t *) id(ai39)
+          };
+          lv_obj_t *dbs[AC_SLOTS] = {
+            id(ad0), id(ad1), id(ad2), id(ad3), id(ad4), id(ad5), id(ad6), id(ad7),
+            id(ad8), id(ad9), id(ad10), id(ad11), id(ad12), id(ad13), id(ad14), id(ad15),
+            id(ad16), id(ad17), id(ad18), id(ad19), id(ad20), id(ad21), id(ad22), id(ad23),
+            id(ad24), id(ad25), id(ad26), id(ad27), id(ad28), id(ad29), id(ad30), id(ad31),
+            id(ad32), id(ad33), id(ad34), id(ad35), id(ad36), id(ad37), id(ad38), id(ad39)
+          };
+          lv_obj_t *sqs[AC_SLOTS] = {
+            id(sq0), id(sq1), id(sq2), id(sq3), id(sq4), id(sq5), id(sq6), id(sq7),
+            id(sq8), id(sq9), id(sq10), id(sq11), id(sq12), id(sq13), id(sq14), id(sq15),
+            id(sq16), id(sq17), id(sq18), id(sq19), id(sq20), id(sq21), id(sq22), id(sq23),
+            id(sq24), id(sq25), id(sq26), id(sq27), id(sq28), id(sq29), id(sq30), id(sq31),
+            id(sq32), id(sq33), id(sq34), id(sq35), id(sq36), id(sq37), id(sq38), id(sq39)
+          };
+          lv_obj_t *vecs[AC_SLOTS] = {
+            id(vec0)->obj, id(vec1)->obj, id(vec2)->obj, id(vec3)->obj, id(vec4)->obj, id(vec5)->obj, id(vec6)->obj, id(vec7)->obj,
+            id(vec8)->obj, id(vec9)->obj, id(vec10)->obj, id(vec11)->obj, id(vec12)->obj, id(vec13)->obj, id(vec14)->obj, id(vec15)->obj,
+            id(vec16)->obj, id(vec17)->obj, id(vec18)->obj, id(vec19)->obj, id(vec20)->obj, id(vec21)->obj, id(vec22)->obj, id(vec23)->obj,
+            id(vec24)->obj, id(vec25)->obj, id(vec26)->obj, id(vec27)->obj, id(vec28)->obj, id(vec29)->obj, id(vec30)->obj, id(vec31)->obj,
+            id(vec32)->obj, id(vec33)->obj, id(vec34)->obj, id(vec35)->obj, id(vec36)->obj, id(vec37)->obj, id(vec38)->obj, id(vec39)->obj
+          };
+          lv_obj_t *trs[AC_SLOTS][6] = {
+            { id(tr0_0), id(tr0_1), id(tr0_2), id(tr0_3), id(tr0_4), id(tr0_5) },
+            { id(tr1_0), id(tr1_1), id(tr1_2), id(tr1_3), id(tr1_4), id(tr1_5) },
+            { id(tr2_0), id(tr2_1), id(tr2_2), id(tr2_3), id(tr2_4), id(tr2_5) },
+            { id(tr3_0), id(tr3_1), id(tr3_2), id(tr3_3), id(tr3_4), id(tr3_5) },
+            { id(tr4_0), id(tr4_1), id(tr4_2), id(tr4_3), id(tr4_4), id(tr4_5) },
+            { id(tr5_0), id(tr5_1), id(tr5_2), id(tr5_3), id(tr5_4), id(tr5_5) },
+            { id(tr6_0), id(tr6_1), id(tr6_2), id(tr6_3), id(tr6_4), id(tr6_5) },
+            { id(tr7_0), id(tr7_1), id(tr7_2), id(tr7_3), id(tr7_4), id(tr7_5) },
+            { id(tr8_0), id(tr8_1), id(tr8_2), id(tr8_3), id(tr8_4), id(tr8_5) },
+            { id(tr9_0), id(tr9_1), id(tr9_2), id(tr9_3), id(tr9_4), id(tr9_5) },
+            { id(tr10_0), id(tr10_1), id(tr10_2), id(tr10_3), id(tr10_4), id(tr10_5) },
+            { id(tr11_0), id(tr11_1), id(tr11_2), id(tr11_3), id(tr11_4), id(tr11_5) },
+            { id(tr12_0), id(tr12_1), id(tr12_2), id(tr12_3), id(tr12_4), id(tr12_5) },
+            { id(tr13_0), id(tr13_1), id(tr13_2), id(tr13_3), id(tr13_4), id(tr13_5) },
+            { id(tr14_0), id(tr14_1), id(tr14_2), id(tr14_3), id(tr14_4), id(tr14_5) },
+            { id(tr15_0), id(tr15_1), id(tr15_2), id(tr15_3), id(tr15_4), id(tr15_5) },
+            { id(tr16_0), id(tr16_1), id(tr16_2), id(tr16_3), id(tr16_4), id(tr16_5) },
+            { id(tr17_0), id(tr17_1), id(tr17_2), id(tr17_3), id(tr17_4), id(tr17_5) },
+            { id(tr18_0), id(tr18_1), id(tr18_2), id(tr18_3), id(tr18_4), id(tr18_5) },
+            { id(tr19_0), id(tr19_1), id(tr19_2), id(tr19_3), id(tr19_4), id(tr19_5) },
+            { id(tr20_0), id(tr20_1), id(tr20_2), id(tr20_3), id(tr20_4), id(tr20_5) },
+            { id(tr21_0), id(tr21_1), id(tr21_2), id(tr21_3), id(tr21_4), id(tr21_5) },
+            { id(tr22_0), id(tr22_1), id(tr22_2), id(tr22_3), id(tr22_4), id(tr22_5) },
+            { id(tr23_0), id(tr23_1), id(tr23_2), id(tr23_3), id(tr23_4), id(tr23_5) },
+            { id(tr24_0), id(tr24_1), id(tr24_2), id(tr24_3), id(tr24_4), id(tr24_5) },
+            { id(tr25_0), id(tr25_1), id(tr25_2), id(tr25_3), id(tr25_4), id(tr25_5) },
+            { id(tr26_0), id(tr26_1), id(tr26_2), id(tr26_3), id(tr26_4), id(tr26_5) },
+            { id(tr27_0), id(tr27_1), id(tr27_2), id(tr27_3), id(tr27_4), id(tr27_5) },
+            { id(tr28_0), id(tr28_1), id(tr28_2), id(tr28_3), id(tr28_4), id(tr28_5) },
+            { id(tr29_0), id(tr29_1), id(tr29_2), id(tr29_3), id(tr29_4), id(tr29_5) },
+            { id(tr30_0), id(tr30_1), id(tr30_2), id(tr30_3), id(tr30_4), id(tr30_5) },
+            { id(tr31_0), id(tr31_1), id(tr31_2), id(tr31_3), id(tr31_4), id(tr31_5) },
+            { id(tr32_0), id(tr32_1), id(tr32_2), id(tr32_3), id(tr32_4), id(tr32_5) },
+            { id(tr33_0), id(tr33_1), id(tr33_2), id(tr33_3), id(tr33_4), id(tr33_5) },
+            { id(tr34_0), id(tr34_1), id(tr34_2), id(tr34_3), id(tr34_4), id(tr34_5) },
+            { id(tr35_0), id(tr35_1), id(tr35_2), id(tr35_3), id(tr35_4), id(tr35_5) },
+            { id(tr36_0), id(tr36_1), id(tr36_2), id(tr36_3), id(tr36_4), id(tr36_5) },
+            { id(tr37_0), id(tr37_1), id(tr37_2), id(tr37_3), id(tr37_4), id(tr37_5) },
+            { id(tr38_0), id(tr38_1), id(tr38_2), id(tr38_3), id(tr38_4), id(tr38_5) },
+            { id(tr39_0), id(tr39_1), id(tr39_2), id(tr39_3), id(tr39_4), id(tr39_5) },
+          };
+          bool atc = id(atc_on);
+          if (id(slot_map).size() != AC_SLOTS) id(slot_map).assign(AC_SLOTS, -1);
+          float lat0 = id(home_lat).state, lon0 = id(home_lon).state;
+          float rng = id(radar_range).state;
+          float coslat = cosf(lat0 * 3.14159265f / 180.0f);
+          float dt = (id(fetch_ms) > 0) ? (millis() - id(fetch_ms)) / 1000.0f : 0.0f;
+          if (dt > 180.0f) dt = 180.0f;   // 資料太舊就不再外插
+          int n = id(ac_lat).size(), nshown = 0;
+          // PPI 模式(PLAN_PPI.md):只在一般畫面生效;掃描線關掉時改成每秒跟著走的全亮圓點
+          const bool ppi_act = id(ppi_on) && !atc;
+          const bool ppi_sw = ppi_act && id(sweep_on);
+          const uint32_t pnow = millis();
+          {
+            static bool reg = false;
+            if (!reg) {
+              for (int k = 0; k < AC_SLOTS; k++) {
+                ppi::g_mark[k] = marks[k];
+                ppi::g_dot[k] = sqs[k];
+                ppi::g_gh[k][0] = trs[k][0];
+                ppi::g_gh[k][1] = trs[k][1];
+              }
+              ppi::g_offx = RS(14);
+              ppi::g_offy = RS(20);
+              ppi::g_dd = RS(10);
+              ppi::g_dbloom = RS(4);
+              // 軌跡/殘影點壓到所有航班標記之下:UI 檔裡 trN_x 排在 acN 後面,原本會蓋在 PPI 圓點上,
+              // 飛機移動不到一個點寬時亮點被啃出缺口、沒動的飛機變成空心環(ATC 歷史點本來也該在方塊後面)
+              lv_obj_t *par = lv_obj_get_parent(marks[0]);
+              // 每架一組,全藏時 LVGL 不必逐點檢查(sweep_fx.h 的 lvq::group)
+              for (int k = 0; k < AC_SLOTS; k++)
+                if (lv_obj_get_parent(trs[k][0]) == par)
+                  lvq::group(par, trs[k], 6, (int32_t) lv_obj_get_index(marks[0]));
+              reg = true;
+            }
+            // paint 位置是螢幕座標:半徑 / 座標一改就全部作廢;PPI 剛打開也從頭來
+            static float s_rng = -1.0f, s_lat = 0.0f, s_lon = 0.0f;
+            static bool s_on = false;
+            if (ppi_sw != s_on || rng != s_rng || lat0 != s_lat || lon0 != s_lon) {
+              ppi::clear();
+              s_on = ppi_sw; s_rng = rng; s_lat = lat0; s_lon = lon0;
+            }
+            ppi::g_on = ppi_sw;
+          }
+          // plane.png 是固定 28x28、不縮放的圖(見 sweep_fx.h 的 acicon),
+          // 但容器錨點和 ATC 方塊都跟著 RADAR_SCALE 走。1024 佈局上照 YAML 的 RS(6)
+          // 擺圖示,中心會比方塊中心偏左 4px、偏上 3px。改成從錨點反推圖示位置,
+          // 800 佈局結果與原本完全相同。
+          static bool ac_img_anchored = false;
+          if (!ac_img_anchored) {
+            for (int k = 0; k < AC_SLOTS; k++)
+              lv_obj_set_pos(imgs[k], RS(14) - 14, RS(20) - 14);
+            no_scrollbars(lv_obj_get_screen(imgs[0]));
+            ac_img_anchored = true;
+          }
+          float earr[AC_SLOTS], noarr[AC_SLOTS];
+          bool selarr[AC_SLOTS];
+          static char dbhid[AC_SLOTS][48];   // #34 FLT LABEL 暫存未選中飛機的標籤文字(ATC 衝突告警者保留)
+          // ---- 分散更新(PLAN_STAGGER.md)----
+          // 每 250ms 跑一次,4 個相位輪流:格位 k 只在 k % 4 == 相位 時更新畫面,每格每秒仍更新一次。
+          // 原本 40 個標記擠在同一幀一起動,那一幀比平常慢 2~3 倍(每秒頓一下);每 15 秒新資料時
+          // 失效區超過上限、LVGL 退回整屏重畫。格位改成依飛機身分固定:一架飛出圈外不會讓後面
+          // 每一格都換成別架而全部重畫。新進來的飛機、或模式 / 設定 / 選取改變時立刻全部更新。
+          static uint8_t s_phase = 0;
+          const uint8_t phase = s_phase;
+          s_phase = (uint8_t) ((s_phase + 1) & 3);
+          bool force;
+          {
+            uint32_t sig = 2166136261u;
+            auto mix = [&](uint32_t v) { sig = (sig ^ v) * 16777619u; };
+            mix(atc); mix(ppi_act); mix(ppi_sw); mix(id(sweep_on)); mix(id(alt_color_on));
+            mix(id(lbl_all_on)); mix(id(atc_route_on));
+            uint32_t f;
+            memcpy(&f, &rng, 4); mix(f);
+            memcpy(&f, &lat0, 4); mix(f);
+            memcpy(&f, &lon0, 4); mix(f);
+            for (char ch : id(sel_cs_g)) mix((uint8_t) ch);
+            static uint32_t s_sig = 0;
+            force = (sig != s_sig);
+            s_sig = sig;
+          }
+          static uint32_t s_key[AC_SLOTS] = {0};   // 各格位目前是哪一架(ppi::key),0 = 空
+          int slot_i[AC_SLOTS];                     // 格位 → 資料索引,-1 = 沒有
+          bool used[AC_SLOTS], upd[AC_SLOTS], fresh[AC_SLOTS];
+          for (int k = 0; k < AC_SLOTS; k++) { slot_i[k] = -1; used[k] = upd[k] = fresh[k] = false; }
+          {
+            int pend[2 * AC_SLOTS];
+            uint32_t pkey[2 * AC_SLOTS];
+            int npend = 0;
+            for (int i = 0; i < n; i++) {
+              float rad = id(ac_trk)[i] * 3.14159265f / 180.0f;
+              float vkm = id(ac_vel)[i] * dt / 1000.0f;
+              float e  = (id(ac_lon)[i] - lon0) * 111.320f * coslat + vkm * sinf(rad);
+              float no = (id(ac_lat)[i] - lat0) * 110.574f          + vkm * cosf(rad);
+              if (e * e + no * no > rng * rng) continue;
+              uint32_t hex = (i < (int) id(ac_hex).size()) ? id(ac_hex)[i] : 0;
+              uint32_t key = ppi::key(hex, id(ac_cs)[i]);
+              int k = 0;
+              while (k < AC_SLOTS && !(s_key[k] == key && slot_i[k] < 0)) k++;
+              if (k < AC_SLOTS) slot_i[k] = i;   // 已經在畫面上:留在原格
+              else if (npend < 2 * AC_SLOTS) { pend[npend] = i; pkey[npend] = key; npend++; }
+            }
+            for (int k = 0; k < AC_SLOTS; k++) if (slot_i[k] < 0) s_key[k] = 0;   // 上次那架不在了
+            for (int q = 0, k = 0; q < npend; q++) {   // 新進來的補空格(滿 40 格時畫面上的優先)
+              while (k < AC_SLOTS && slot_i[k] >= 0) k++;
+              if (k >= AC_SLOTS) break;
+              slot_i[k] = pend[q]; s_key[k] = pkey[q]; fresh[k] = true;
+            }
+          }
+          for (int shown = 0; shown < AC_SLOTS; shown++) {   // shown = 格位編號
+            const int i = slot_i[shown];
+            if (i < 0) continue;
+            used[shown] = true;
+            const bool up = force || fresh[shown] || (shown & 3) == phase;   // 這次輪到更新畫面
+            upd[shown] = up;
+            float rad = id(ac_trk)[i] * 3.14159265f / 180.0f;
+            float vkm = id(ac_vel)[i] * dt / 1000.0f;
+            float e  = (id(ac_lon)[i] - lon0) * 111.320f * coslat + vkm * sinf(rad);
+            float no = (id(ac_lat)[i] - lat0) * 110.574f          + vkm * cosf(rad);
+            int px = RS(240) + (int) (e / rng * (float) RADAR_R);
+            int py = RS(240) - (int) (no / rng * (float) RADAR_R);
+            bool selg = (!id(sel_cs_g).empty() && id(ac_cs)[i] == id(sel_cs_g));
+            earr[shown] = e; noarr[shown] = no; selarr[shown] = selg;
+            if (id(slot_angle).size() != AC_SLOTS) id(slot_angle).assign(AC_SLOTS, -1.0f);
+            float bearing = atan2f(e, no) * 57.29578f;   // 0=北,順時針
+            if (bearing < 0) bearing += 360.0f;
+            id(slot_angle)[shown] = bearing;
+            id(slot_map)[shown] = i;
+            nshown++;
+            if (ppi_sw) {
+              // PPI:標記停在最近一次被掃到的位置(ppi::apply),這裡只記下 slot 對到哪一架、現在外插到哪
+              bool added = false;
+              uint32_t hex = (i < (int) id(ac_hex).size()) ? id(ac_hex)[i] : 0;
+              int k = ppi::find_or_add(ppi::key(hex, id(ac_cs)[i]), pnow, &added);
+              ppi::g_ent1[shown] = (uint8_t) (k + 1);
+              ppi::g_cx[shown] = (int16_t) px;
+              ppi::g_cy[shown] = (int16_t) py;
+              // 剛打開 / 剛改半徑:圈內的飛機直接以已暗的亮度出現在目前位置,不必等一圈
+              if (added && ppi::g_need_seed) ppi::paint(k, px, py, pnow - sweepfx::g_period);
+            }
+            if (!up) continue;
+            // ---- 以下是畫面更新:只有這次輪到的格位(或新進來的、強制全部更新時)----
+            // 標籤避讓:ATC 模式且向量線朝右(航向 0~180)時,標籤翻到符號左側
+            if (id(lbl_side).size() != AC_SLOTS) id(lbl_side).assign(AC_SLOTS, 0);
+            bool lside = atc && sinf(rad) > 0.0f;
+            if ((uint8_t) lside != id(lbl_side)[shown]) {
+              id(lbl_side)[shown] = lside ? 1 : 0;
+              lv_obj_set_pos(imgs[shown], (lside ? RS(108) : RS(14)) - 14, RS(20) - 14);
+              lv_obj_set_pos(sqs[shown], lside ? RS(105) : RS(11), RS(17));
+              if (lside) {
+                lv_obj_set_width(dbs[shown], RS(88));
+                lv_obj_set_style_text_align(dbs[shown], LV_TEXT_ALIGN_RIGHT, 0);
+                lv_obj_set_pos(dbs[shown], 0, RS(4));
+              } else {
+                lv_obj_set_width(dbs[shown], LV_SIZE_CONTENT);
+                lv_obj_set_style_text_align(dbs[shown], LV_TEXT_ALIGN_LEFT, 0);
+                lv_obj_set_pos(dbs[shown], RS(32), RS(4));
+              }
+            }
+            if (!ppi_sw) {
+              // 圖示中心對準位置(左置標籤時符號在容器右側)
+              // 以下 setter 一律「值有變才設」(sweep_fx.h 的 lvq):LVGL 8 同值也會失效整個標記容器
+              lvq::pos(marks[shown], lside ? px - RS(108) : px - RS(14), py - RS(20));
+            }
+            acicon::set(shown, imgs[shown], ((int16_t)(id(ac_trk)[i] * 10.0f)) % 3600);
+            bool altc = id(alt_color_on);
+            uint32_t altrgb = sweepfx::alt_rgb(id(ac_alt)[i]);
+            lvq::recolor(imgs[shown], sweepfx::icon_color(selg, sweepfx::g_lvl[shown], altc, id(ac_alt)[i]));
+            lvq::recolor_opa(imgs[shown], LV_OPA_COVER);
+            // 訊號延遲:last_contact 超過 60 秒沒更新
+            bool stale = false;
+            if (id(rtc_time).now().is_valid()) {
+              uint32_t now_epoch = (uint32_t) id(rtc_time).now().timestamp;
+              uint32_t lc = (i < (int) id(ac_lc).size()) ? id(ac_lc)[i] : now_epoch;
+              stale = (now_epoch > lc) && (now_epoch - lc > 60);
+            }
+            if (atc) {
+              lvq::show(imgs[shown], false);
+              // PPI 會把方塊改成較大的圓點、軌跡點放大當殘影:切回 ATC 時還原(值有變才設)
+              lvq::radius(sqs[shown], 0);
+              lvq::size(sqs[shown], RS(6), RS(6));
+              lvq::pos(sqs[shown], lside ? RS(105) : RS(11), RS(17));
+              for (int k = 0; k < 6; k++) lvq::size(trs[shown][k], RS(3), RS(3));
+              lvq::show(sqs[shown], true);
+              // 依高度上色時訊號延遲改成同色降亮度(黃色會跟 10~20k 那段撞色)
+              uint32_t basecol = selg ? 0xFFFFFF
+                               : altc ? (stale ? sweepfx::dim(altrgb, 50) : altrgb)
+                                      : (stale ? 0xFFCC00 : 0x00FF41);
+              lvq::bg_color(sqs[shown], lv_color_hex(basecol));
+              lvq::text_color(dbs[shown], lv_color_hex(basecol));
+              lvq::line_color(vecs[shown], lv_color_hex(altc ? altrgb : 0x00FF41));
+              // 速度向量線:未來 120 秒推算位置,超出雷達圈就沿方向 clamp 回圓周上
+              float vkm2 = id(ac_vel)[i] * 120.0f / 1000.0f;
+              float e2 = e + vkm2 * sinf(rad);
+              float n2 = no + vkm2 * cosf(rad);
+              float d2 = sqrtf(e2 * e2 + n2 * n2);
+              if (d2 > rng) { e2 *= rng / d2; n2 *= rng / d2; }
+              int px2 = RS(240) + (int) (e2 / rng * (float) RADAR_R);
+              int py2 = RS(240) - (int) (n2 / rng * (float) RADAR_R);
+              static lv_point_precise_t vp[AC_SLOTS][2];   // LVGL 9 的 line 點座標型別
+              vp[shown][0].x = px;  vp[shown][0].y = py;
+              vp[shown][1].x = px2; vp[shown][1].y = py2;
+              lineutil::set_points(vecs[shown], vp[shown], 2);   // 只失效線的外接矩形(見 sweep_fx.h)
+              lvq::show(vecs[shown], true);
+              // 歷史軌跡點線:每段歷史放中點+端點兩顆小圓點(至多 6 顆,漸淡),
+              // 與實線向量做出視覺區隔。trail 依資料索引 i 儲存(0=最新),首個無效點即停
+              {
+                int lx = px, ly = py, k = 0, d = 0;
+                lv_color_t tcol = lv_color_hex(altc ? altrgb : 0x00E048);
+                for (; k < 3; k++) {
+                  float tlat = (i < AC_SLOTS) ? id(trail_lat)[i * 3 + k] : NAN;
+                  float tlon = (i < AC_SLOTS) ? id(trail_lon)[i * 3 + k] : NAN;
+                  if (isnan(tlat) || isnan(tlon)) break;
+                  float te = (tlon - lon0) * 111.320f * coslat;
+                  float tn = (tlat - lat0) * 110.574f;
+                  if (te * te + tn * tn > rng * rng) break;
+                  int tx = RS(240) + (int) (te / rng * (float) RADAR_R);
+                  int ty = RS(240) - (int) (tn / rng * (float) RADAR_R);
+                  lvq::pos(trs[shown][d], (lx + tx) / 2 - 1, (ly + ty) / 2 - 1);
+                  lvq::bg_color(trs[shown][d], tcol);
+                  lvq::show_dot(trs[shown][d], true);
+                  d++;
+                  lvq::pos(trs[shown][d], tx - 1, ty - 1);
+                  lvq::bg_color(trs[shown][d], tcol);
+                  lvq::show_dot(trs[shown][d], true);
+                  d++;
+                  lx = tx; ly = ty;
+                }
+                for (; d < 6; d++) lvq::show_dot(trs[shown][d], false);
+              }
+            } else if (ppi_act) {
+              // PPI:飛機圖示換成圓點(ATC 方塊改圓角),殘影用 ATC 軌跡點的前兩顆
+              uint32_t base = selg ? 0xFFFFFF : (altc ? altrgb : 0x00FF41);
+              lvq::show(imgs[shown], false);
+              lvq::show(vecs[shown], false);
+              // 6px 的 ATC 方塊壓在回波 / 地圖上太小:圓點 10px、殘影 7px(1024 版照 RS 放大),中心不變;
+              // 掃描線開著時圓點大小由 ppi::apply 依亮度決定(剛掃到脹到 14px 再縮回)
+              lvq::radius(sqs[shown], LV_RADIUS_CIRCLE);
+              lvq::show(sqs[shown], true);
+              for (int k = 0; k < 2; k++) {
+                lvq::size(trs[shown][k], RS(7), RS(7));
+                lvq::radius(trs[shown][k], LV_RADIUS_CIRCLE);
+              }
+              for (int k = 2; k < 6; k++) lvq::show_dot(trs[shown][k], false);
+              if (ppi_sw) {
+                ppi::g_base[shown] = base;
+                ppi::g_sel[shown] = selg;
+                ppi::apply(shown, pnow);   // 位置 / 顯隱 / 亮度 / 殘影都照 paint 狀態
+              } else {                     // 掃描線關著:全亮、每秒跟著外插位置走、沒有殘影
+                lvq::size(sqs[shown], RS(10), RS(10));
+                lvq::pos(sqs[shown], RS(14) - RS(10) / 2, RS(20) - RS(10) / 2);
+                lvq::bg_color(sqs[shown], lv_color_hex(base));
+                for (int k = 0; k < 2; k++) lvq::show_dot(trs[shown][k], false);
+              }
+              lvq::text_color(dbs[shown], lv_color_hex(!altc ? 0x9AE6B4 : (selg ? 0xFFFFFF : altrgb)));
+            } else {
+              lvq::show(imgs[shown], true);
+              lvq::show(sqs[shown], false);
+              lvq::show(vecs[shown], false);
+              for (int k = 0; k < 6; k++) lvq::show_dot(trs[shown][k], false);
+              // 預設標籤色;依高度上色時跟圖示同色(選中 = 白)
+              lvq::text_color(dbs[shown], lv_color_hex(!altc ? 0x9AE6B4 : (selg ? 0xFFFFFF : altrgb)));
+            }
+            char db[48];
+            if (atc) {
+              const char *arrow = (id(ac_vr)[i] > 0.5f) ? "↑" : (id(ac_vr)[i] < -0.5f ? "↓" : "=");
+              snprintf(db, sizeof(db), "%s%s\nFL%03.0f%s%.0fkts", id(ac_cs)[i].c_str(),
+                       stale ? "*" : "", id(ac_alt)[i] * 0.032808f, arrow, id(ac_vel)[i] * 1.9438f);
+              if (id(atc_route_on)) {
+                // 起訖站第三行(例 KHH-KIX):快取未命中會排背景查詢,查到前不顯示
+                std::string rt = radar_bg::route_cache_get(id(ac_cs)[i]);
+                if (!rt.empty() && rt != "-") {
+                  size_t dl = strlen(db);
+                  snprintf(db + dl, sizeof(db) - dl, "\n%s", rt.c_str());
+                }
+              }
+            } else {
+              snprintf(db, sizeof(db), "%s\n%03.0f %.0f", id(ac_cs)[i].c_str(),
+                       id(ac_alt)[i] * 0.032808f, id(ac_vel)[i] * 1.9438f);
+            }
+            if ((!id(lbl_all_on) || ppi_act) && !selg) {   // #34 FLT LABEL 關掉(或 PPI)→ 只在選中的飛機顯示標籤:文字先留著,衝突判定後再決定清空或保留
+              strncpy(dbhid[shown], db, sizeof(dbhid[shown]) - 1);
+              dbhid[shown][sizeof(dbhid[shown]) - 1] = 0;
+            } else {
+              dbhid[shown][0] = 0;
+              if (strcmp(lv_label_get_text(dbs[shown]), db) != 0)
+                lv_label_set_text(dbs[shown], db);
+            }
+            if (!ppi_sw) lvq::show(marks[shown], true);   // 已經顯示就不要再 clear(LVGL 8 會失效整個容器);PPI 由 ppi::apply 決定
+          }
+          // STCA:兩兩比對水平距離 < 5.5km 且高度差 < 300m → 衝突告警(紅色,選取中則紅白交替)
+          // 任一架低於 2000ft(610m)不比:機場附近起降的飛機(進場間隔本來就是 3 浬 ≈ 5.5km)
+          // 幾乎永遠成立,跟真實航管的 STCA 一樣,終端區低空不發告警
+          static constexpr float STCA_FLOOR_M = 610.0f;
+          if (id(conflict_slot).size() != AC_SLOTS) id(conflict_slot).assign(AC_SLOTS, 0);
+          for (int a = 0; a < AC_SLOTS; a++) id(conflict_slot)[a] = 0;
+          if (atc) {
+            for (int a = 0; a < AC_SLOTS; a++) {
+              if (!used[a]) continue;
+              int ia = id(slot_map)[a];
+              if (id(ac_alt)[ia] < STCA_FLOOR_M) continue;
+              for (int b = a + 1; b < AC_SLOTS; b++) {
+                if (!used[b]) continue;
+                int ib = id(slot_map)[b];
+                if (id(ac_alt)[ib] < STCA_FLOOR_M) continue;
+                float dex = earr[a] - earr[b], dno = noarr[a] - noarr[b];
+                float dist = sqrtf(dex * dex + dno * dno);
+                float dalt = fabsf(id(ac_alt)[ia] - id(ac_alt)[ib]);
+                if (dist < 5.5f && dalt < 300.0f) {
+                  id(conflict_slot)[a] = 1;
+                  id(conflict_slot)[b] = 1;
+                }
+              }
+            }
+            for (int a = 0; a < AC_SLOTS; a++) {   // 紅色只套在這次有更新的格位(底色剛被重設)
+              if (!upd[a] || !id(conflict_slot)[a]) continue;
+              bool blink = (millis() / 1000) % 2 == 0;
+              uint32_t col = (selarr[a] && !blink) ? 0xFFFFFF : 0xFF0033;
+              lv_obj_set_style_bg_color(sqs[a], lv_color_hex(col), 0);
+              lv_obj_set_style_text_color(dbs[a], lv_color_hex(col), 0);
+            }
+          }
+          for (int a = 0; a < AC_SLOTS; a++) {   // #34 FLT LABEL:未選中且無衝突告警 → 清空標籤
+            if (!upd[a] || !dbhid[a][0]) continue;
+            const char *want = id(conflict_slot)[a] ? dbhid[a] : "";
+            if (strcmp(lv_label_get_text(dbs[a]), want) != 0) lv_label_set_text(dbs[a], want);
+          }
+          for (int i = 0; i < AC_SLOTS; i++) {
+            if (used[i]) continue;
+            lv_obj_add_flag(marks[i], LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(vecs[i], LV_OBJ_FLAG_HIDDEN);
+            for (int k = 0; k < 6; k++) lvq::show_dot(trs[i][k], false);
+            id(slot_map)[i] = -1;
+            if (id(slot_angle).size() == AC_SLOTS) id(slot_angle)[i] = -1.0f;
+            ppi::g_ent1[i] = 0;
+          }
+          if (ppi_sw && nshown > 0) ppi::g_need_seed = false;   // 這一批已經直接顯示;之後進圈的要等被掃到
+          // #22 第二階段:選中航班的完整航跡(進入畫面以來)。從目前外插位置往回走,
+          // 出了雷達圈就停(lv_line 不能斷段),再反轉成舊→新。點陣列必須 static:
+          // LVGL 的 lv_line_set_points 只存指標,不複製
+          if (phase == 0 || force) {   // 每秒一次(相位 0)或強制更新時才重算
+            static lv_point_precise_t tp[trk::PTS + 1];   // LVGL 9 的 line 點座標型別
+            lv_obj_t *ln = id(sel_track)->obj;
+            int si = -1;
+            if (!id(sel_cs_g).empty())
+              for (int k = 0; k < (int) id(ac_cs).size(); k++)
+                if (id(ac_cs)[k] == id(sel_cs_g)) { si = k; break; }
+            const trk::Track *t = (si >= 0 && si < (int) id(ac_hex).size()) ? trk::find(id(ac_hex)[si]) : nullptr;
+            int np = 0;
+            if (t && t->n > 0) {
+              float lat0 = id(home_lat).state, lon0 = id(home_lon).state;
+              float rng = id(radar_range).state;
+              float coslat = cosf(lat0 * 3.14159265f / 180.0f);
+              float dt = (id(fetch_ms) > 0) ? (millis() - id(fetch_ms)) / 1000.0f : 0.0f;
+              if (dt > 180.0f) dt = 180.0f;
+              auto put = [&](float e, float no) -> bool {
+                if (e * e + no * no > rng * rng) return false;
+                tp[np].x = RS(240) + (int) (e / rng * (float) RADAR_R);
+                tp[np].y = RS(240) - (int) (no / rng * (float) RADAR_R);
+                np++;
+                return true;
+              };
+              // 目前位置(與飛機圖示同一套外插),讓航跡接到圖示上
+              float rad = id(ac_trk)[si] * 3.14159265f / 180.0f;
+              float vkm = id(ac_vel)[si] * dt / 1000.0f;
+              float ce = (id(ac_lon)[si] - lon0) * 111.320f * coslat + vkm * sinf(rad);
+              float cn = (id(ac_lat)[si] - lat0) * 110.574f + vkm * cosf(rad);
+              // PPI:航跡接到光點(上次被掃到的位置)。比光點更前面的抓取點先跳過,
+              // 不然線會往前戳出去再折回光點
+              bool ahead = false;
+              if (ppi::g_on) {
+                int pi = ppi::find(ppi::key(id(ac_hex)[si], id(ac_cs)[si]));
+                if (pi >= 0 && ppi::g_tab[pi].n) {
+                  ce = (ppi::g_tab[pi].x[0] - RS(240)) * rng / (float) RADAR_R;
+                  cn = (RS(240) - ppi::g_tab[pi].y[0]) * rng / (float) RADAR_R;
+                  ahead = true;
+                }
+              }
+              if (put(ce, cn)) {
+                for (int k = t->n - 1; k >= 0; k--) {
+                  float te = (t->lon[k] - lon0) * 111.320f * coslat, tn = (t->lat[k] - lat0) * 110.574f;
+                  if (ahead) {
+                    if ((te - ce) * sinf(rad) + (tn - cn) * cosf(rad) > 0.0f) continue;
+                    ahead = false;
+                  }
+                  if (!put(te, tn)) break;
+                }
+              }
+              for (int a = 0, b = np - 1; a < b; a++, b--) std::swap(tp[a], tp[b]);
+            }
+            if (np >= 2) {
+              lineutil::set_points(ln, tp, np);   // 只失效線的外接矩形(見 sweep_fx.h)
+              lv_obj_clear_flag(ln, LV_OBJ_FLAG_HIDDEN);
+            } else {
+              lv_obj_add_flag(ln, LV_OBJ_FLAG_HIDDEN);
+            }
+          }
+  # 掃描線動畫(每動一次就自己觸發重畫,見下方 refresh_now;一圈的時間見 Sweep Period,角度用時間基準→不受幀率漂移)
+  - interval: ${sweep_ms}
+    then:
+      - lambda: |-
+          const float PERIOD = (float) sweepfx::g_period;   // 一圈毫秒數(Sweep Period,預設 12 秒)
+          uint32_t now = millis();
+          float prev = id(sweep_angle);
+          // 先取餘數再轉浮點:直接把 now 轉 float,開機越久有效位數越不夠,幾天後掃描線會一頓一頓
+          float cur = (float) (now % (uint32_t) sweepfx::g_period) * 360.0f / PERIOD;
+          id(sweep_angle) = cur;
+          // 背光關著時面板雖然是暗的,LVGL 卻照常重繪(這個專案從來沒有呼叫
+          // lvgl.pause)。掃描線每幀 invalidate 的是「圓心到端點」的軸對齊
+          // 矩形,九條疊起來接近一個象限,等於白白拿重繪去跟面板掃描 DMA 搶
+          // PSRAM 頻寬。這裡跳過所有會 invalidate 的呼叫;角度與輝度衰減仍
+          // 照時間推進,所以亮起來的瞬間不會跳格。
+          const bool dark = !id(backlight).current_values.is_on();
+          const bool sw = id(sweep_on);            // 關掉掃描線(#21):不畫線、不觸發飛機高亮
+          const float DEG = 3.14159265f / 180.0f;
+          // 掃描線、光暈、扇形、海岸線 / 距離環餘暉都在 sweep_fx.h 的單一物件裡畫;
+          // coastfx::step 只把這一幀掃過的楔形沿半徑切段失效(不再失效整個外接矩形)。
+          if (!dark && sw) {
+            coastfx::step(prev, cur);
+            sweepfx::refresh_now();
+          } else {
+            coastfx::g_sweep = (int16_t) ((int) (cur * 10.0f) % 3600);   // 暗著:只記角度,不重畫
+            sweepfx::g_ang = cur;
+          }
+          // 航班:被掃到 → 閃冷白,之後先快後慢地回原色(sweep_fx.h,約 5.5 秒)。
+          // 亮度量化成 20 階,階有變才 recolor:40 架每幀都 recolor 會超過 LVGL 的失效區上限而整屏重畫。
+          // (以前這裡檢查 slot_glow.size() != 10,航班上限改成 40 之後就一直提早 return,高亮從沒作用過)
+          lv_obj_t *imgs[AC_SLOTS] = {
+            (lv_obj_t *) id(ai0), (lv_obj_t *) id(ai1), (lv_obj_t *) id(ai2), (lv_obj_t *) id(ai3), (lv_obj_t *) id(ai4), (lv_obj_t *) id(ai5), (lv_obj_t *) id(ai6), (lv_obj_t *) id(ai7),
+            (lv_obj_t *) id(ai8), (lv_obj_t *) id(ai9), (lv_obj_t *) id(ai10), (lv_obj_t *) id(ai11), (lv_obj_t *) id(ai12), (lv_obj_t *) id(ai13), (lv_obj_t *) id(ai14), (lv_obj_t *) id(ai15),
+            (lv_obj_t *) id(ai16), (lv_obj_t *) id(ai17), (lv_obj_t *) id(ai18), (lv_obj_t *) id(ai19), (lv_obj_t *) id(ai20), (lv_obj_t *) id(ai21), (lv_obj_t *) id(ai22), (lv_obj_t *) id(ai23),
+            (lv_obj_t *) id(ai24), (lv_obj_t *) id(ai25), (lv_obj_t *) id(ai26), (lv_obj_t *) id(ai27), (lv_obj_t *) id(ai28), (lv_obj_t *) id(ai29), (lv_obj_t *) id(ai30), (lv_obj_t *) id(ai31),
+            (lv_obj_t *) id(ai32), (lv_obj_t *) id(ai33), (lv_obj_t *) id(ai34), (lv_obj_t *) id(ai35), (lv_obj_t *) id(ai36), (lv_obj_t *) id(ai37), (lv_obj_t *) id(ai38), (lv_obj_t *) id(ai39)
+          };
+          if ((int) id(slot_angle).size() < AC_SLOTS) return;
+          for (int i = 0; i < AC_SLOTS; i++) {
+            float ang = id(slot_angle)[i];
+            if (ang < 0) { sweepfx::g_hit[i] = 0; continue; }
+            bool crossed = false;
+            if (!sw)              crossed = false;
+            else if (cur >= prev) crossed = (ang > prev && ang <= cur);
+            else                  crossed = (ang > prev || ang <= cur);   // 跨 360
+            if (ppi::g_on) {
+              // PPI:掃到才把圓點搬到目前位置(上一個位置變殘影),不等下一個整秒,光點才會在掃描線下跳
+              int k = (int) ppi::g_ent1[i] - 1;
+              if (k < 0) continue;
+              if (crossed) ppi::paint(k, ppi::g_cx[i], ppi::g_cy[i], now);
+              if (!crossed && ppi::level(k, now) == sweepfx::g_lvl[i]) continue;
+              if (dark) { sweepfx::g_lvl[i] = ppi::level(k, now); continue; }   // 暗著:只記狀態,每秒迴圈會套上
+              ppi::apply(i, now);
+              continue;
+            }
+            if (crossed) sweepfx::g_hit[i] = now ? now : 1;
+            uint8_t lv = sweepfx::level(i, now);
+            if (lv == sweepfx::g_lvl[i]) continue;
+            sweepfx::g_lvl[i] = lv;
+            if (dark) continue;   // 螢幕是暗的:亮度照算,但不要 invalidate 圖示
+            int idx = (i < (int) id(slot_map).size()) ? id(slot_map)[i] : -1;
+            bool selg = (idx >= 0 && !id(sel_cs_g).empty() &&
+                         idx < (int) id(ac_cs).size() && id(ac_cs)[idx] == id(sel_cs_g));
+            float alt_m = (idx >= 0 && idx < (int) id(ac_alt).size()) ? id(ac_alt)[idx] : 0.0f;
+            lv_obj_set_style_img_recolor(imgs[i], sweepfx::icon_color(selg, lv, id(alt_color_on), alt_m), 0);
+          }
+  # 回波每 10 分鐘更新(開啟時)
+  - interval: 600s
+    then:
+      - if:
+          condition:
+            lambda: |-
+              return id(echo_on) && wifi::global_wifi_component->is_connected() &&
+                     (id(backlight).current_values.is_on() || id(poll_when_off));
+          then:
+            - script.execute: echo_refresh
+  # #24 I2C 本地感測器:開機 3 秒後探測一次,之後每 100ms 讓到時間的裝置走一步
+  # 時鐘頁 CTRL:送到期的操作、逾時還原、操作後回讀狀態
+  - interval: 100ms
+    then:
+      - lambda: 'ctrl::tick();'
+      - lambda: |-
+          if (!isens::g_probed) {
+            if (millis() > 3000) isens::probe(id(sens_i2c));
+            return;
+          }
+          isens::tick();
+  # #24 感測器曲線取樣:每 1 分鐘一點,24 小時 1440 點
+  - interval: 60s
+    then:
+      - lambda: 'shub::sample();'
+  # #24 HA 感測器數值:每 15 秒(只抓選中的最多 4 個,一次請求)
+  - interval: 15s
+    then:
+      - script.execute: shub_ha_poll
+  # #24 時鐘頁顯示中:每 5 秒重排(AUTO 格數會隨數值增減)+ 刷新數值與曲線;CTRL 模式讀裝置狀態
+  - interval: 5s
+    then:
+      - script.execute: shub_refresh
+      - script.execute: ctl_poll
+  # 每 5 秒刷新 WiFi 狀態與座標顯示(只重繪那兩行)
+  - interval: 5s
+    then:
+      - lambda: |-
+          bool up = wifi::global_wifi_component->is_connected();
+          lv_label_set_text(id(wifi_icon), up ? LV_SYMBOL_WIFI : LV_SYMBOL_WARNING);
+          lv_obj_set_style_text_color(id(wifi_icon), lv_color_hex(up ? 0x00E66E : 0xFF7800), 0);
+      - lvgl.label.update:
+          id: coords_label
+          text: !lambda |-
+            char buf[48];
+            const float la = id(home_lat).state;
+            const float lo = id(home_lon).state;
+            snprintf(buf, sizeof(buf), id(units_imperial) ? "%.4f%c  %.4f%c  R%.0fmi" : "%.4f%c  %.4f%c  R%.0fkm",
+                     fabsf(la), la >= 0 ? 'N' : 'S', fabsf(lo), lo >= 0 ? 'E' : 'W',
+                     id(radar_range).state * (id(units_imperial) ? 0.6214f : 1.0f));
+            return std::string(buf);
+
+# =====================================================================
+#  Hardware pin map / 硬體腳位定義
+#  Board: generic "esp32-s3-5inch-rgb-001" (ESP32-S3, 16MB flash,
+#  8MB octal PSRAM, 800x480 ST7262 parallel-RGB panel, GT911 touch).
+#  Using a different S3 + 800x480 RGB + GT911 board? Edit the pins and
+#  panel timings below to match your board's schematic - see README
+#  "Compatible boards".
+# =====================================================================
+
+# ---- 字型 ----
+font:
+  - file: "gfonts://Roboto Condensed"
+    id: font_small
+    size: ${f_small}
+    # 喇叭名稱常為中文:繁體=Big5 一級常用字、簡體=GB2312 一級扣重複
+    # (tools/make_cjk_glyphs.py 產生)
+    extras:
+      - file: "gfonts://Noto Sans TC"
+        glyphs:
+          - !include ../cjk_glyphs.yaml
+      - file: "gfonts://Noto Sans SC"
+        glyphs:
+          - !include ../cjk_glyphs_sc.yaml
+  - file: "gfonts://Roboto Condensed"
+    id: font_mid
+    size: ${f_mid}
+  - file: "gfonts://Roboto Condensed@700"
+    id: font_clock
+    size: ${f_clock}
+    glyphs: "0123456789:- ALMR"
+  - file: "gfonts://Roboto Condensed@700"
+    id: font_value              # #24 感測器卡片的大數字
+    size: ${f_value}
+    glyphs: "0123456789.-"
+  - file: "gfonts://Roboto Condensed@700"
+    id: font_clock_xl           # #24 時鐘頁大時鐘模式
+    size: ${f_clock_xl}
+    glyphs: "0123456789:-"
+  - file: "gfonts://Roboto Condensed"
+    id: font_date               # #24 時鐘頁日期:Nov. 27 2026 (Fri)
+    size: ${f_date}
+    glyphs: "0123456789.() ADFJMNOSTWabcdeghilnoprtuvy"
+  - file: "gfonts://Roboto Mono"
+    id: font_mono
+    size: ${f_mono}
+  - file: "gfonts://Roboto Condensed"
+    id: font_tiny
+    size: ${f_tiny}
+    # ATC 標籤的爬升/下降箭頭:Roboto Condensed 沒有 U+2191/2193。
+    # ESPHome extras 的 offset_y 用「該字型自己的 ascender」算,行高卻依主字型,
+    # 所以 extras 字型 14px 的 ascender 必須 ≈13 才對得齊基線。
+    # DejaVu Sans:ascender=13(吻合)、箭頭 5px 寬 1bpp 仍有箭頭形;
+    # Noto Sans Symbols ascender=21 → 箭頭整根掉到基線下;gfonts Roboto 缺這兩字。
+    # (字型檔取自 LVGL 內附,Bitstream Vera/DejaVu 授權,可自由散布)
+    extras:
+      - file: "fonts/DejaVuSans.ttf"
+        glyphs: ["↑", "↓"]
+
+image:
+  - file: plane.png
+    id: plane_img
+    type: RGB565
+    transparency: alpha_channel

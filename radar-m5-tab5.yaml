@@ -1,0 +1,58 @@
+# =====================================================================
+#  Flight Radar — M5Stack Tab5 (K145, ST7121/ST7123 5.0" 1280x720 MIPI-DSI)
+#    ESP32-P4NRW32 + 32 MB HEX PSRAM + 16 MB Flash + ESP32-C6 Wi-Fi 6
+#    Default demo airspace: Newark Liberty / NYC (EWR / TEB / LGA / JFK)
+#
+#  Hardware notes:
+#    - Display panel IC: Tab5 K145 units labeled ST7123 ship with either an
+#      ST7121 (touch FW version 1) or ST7123 (touch FW version 3) display IC.
+#      Check boot serial log for "ST7123 FW version: X (3=ST7123, 1=ST7121)".
+#      If the screen stays blank, switch tab5_panel_model between
+#      "M5STACK-TAB5-ST7121" and "M5STACK-TAB5-ST7123" and re-flash.
+#    - Silicon revision: Tab5 ships with ESP32-P4 pre-v3 silicon by default
+#      (p4_engineering_sample: "true"). If esptool prints "chip revision: v3.x",
+#      set p4_engineering_sample: "false" and p4_hw_ecdsa: "y".
+#    - Flip screen 180° anytime from Settings -> FLIP 180 (persisted in NVS).
+#    - For Wi-Fi credentials & custom home coordinates, copy
+#      radar-m5-tab5-local.yaml.example -> radar-m5-tab5-local.yaml (gitignored).
+# =====================================================================
+
+substitutions:
+  # P4 execute_from_psram + 256KB L2 cache matches radar-p4-7b.yaml smooth sweep pacing
+  sweep_ms: 16ms
+  loop_ms: "8"
+
+  # Display geometry: 1280x720 landscape (720x1280 native portrait rotated 90° by LVGL PPA)
+  disp_w: "1280"
+  disp_h: "720"
+  radar_canvas: "684"          # 456 * 1.5 — matches ui/ui_1280x720.yaml (zero vertical clipping)
+
+  # Tab5 hardware switches
+  # ST7123 touch FW version 1 -> "M5STACK-TAB5-ST7121"; FW version 3 -> "M5STACK-TAB5-ST7123".
+  tab5_panel_model: "M5STACK-TAB5-ST7121"
+  p4_engineering_sample: "true"             # ESP32-P4 rev < v3.0 (e.g. rev1.3)
+  p4_hw_ecdsa: "n"                          # Switch to "y" only for chip rev >= v3.0
+
+  # Default demo location: Newark Liberty Intl Airport (EWR / NYC metro airspace)
+  # Override via on-screen Settings or radar-m5-tab5-local.yaml.
+  default_lat: "40.6895"
+  default_lon: "-74.1745"
+  default_range_km: "64"       # 40 miles (matches Tab5 zoom stop #3)
+  default_tz_sel: "9"          # index 9 = "NEW YORK (UTC-5)" (EST5EDT with auto DST)
+  default_data_src: "2"        # index 2 = "ADSB.LOL" (free, no API key required)
+  default_units_imperial: "true"  # US aviation units: ft / kt / mi / °F
+
+  # Font sizes scaled x1.5 from 800x480 base (f_value/f_clock_xl/f_date = 7B x1.2)
+  f_small: "33"
+  f_mid: "42"
+  f_clock: "96"
+  f_mono: "27"
+  f_tiny: "21"
+  f_value: "70"
+  f_clock_xl: "211"
+  f_date: "54"
+
+packages:
+  core:  !include common/core.yaml
+  board: !include boards/m5stack_tab5.yaml
+  ui:    !include ui/ui_1280x720.yaml

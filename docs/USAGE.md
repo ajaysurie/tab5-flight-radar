@@ -1,0 +1,376 @@
+# Usage guide / 使用指南
+
+The features that need more than a sentence: alarms (including Google Nest
+speakers), ATC mode, screenshots to Home Assistant, and using the radar outside
+Taiwan.
+
+需要多講幾句的功能:鬧鐘(含 Google Nest 喇叭)、ATC 模式、截圖存到 Home
+Assistant,以及在台灣以外地區使用。
+
+[English](#english) · [中文](#中文)
+
+## English
+## Alarm clock
+
+- Tap the **clock** to open the alarm page (4 slots). For each: enable, tap the time to open a large scroll-wheel time picker, choose the weekdays, and (optionally) pick that alarm's own speaker from the dropdown at the end of its row.
+- In the config fields set **Alarm Speaker** (a Home Assistant `media_player` entity, e.g. `media_player.living_room`) and optionally **Alarm Sound URL** (an mp3).
+- In Home Assistant, open the device page and enable **"Allow the device to perform Home Assistant actions."** Otherwise the ESP32 cannot command the speaker.
+- When an alarm fires, a **SNOOZE 9m / DISMISS** panel appears on screen. The sound **re-plays every 15 s until you press DISMISS**, so a short mp3 still keeps ringing.
+
+### LOCAL SPEAKER (boards with onboard audio)
+
+On boards that have an audio codec and a speaker header, the speaker dropdowns list **LOCAL SPEAKER** as the first entry. Pick it and the alarm beeps from the board itself — no Home Assistant, no token, no network involved. It is the only entry you get without an HA token.
+
+The beep is a synthesised RTTTL tone (three short 1 kHz chirps per group, ~9 s, repeated every 15 s until DISMISS). To change the melody, edit the `rtttl.play` string in that board's file under `boards/`.
+
+Which boards have it:
+
+| Board | Onboard speaker |
+|---|---|
+| Waveshare ESP32-P4-WIFI6-Touch-LCD-7B | **Yes** — ES8311 codec + amplifier, MX1.25 speaker header |
+| Waveshare ESP32-S3-Touch-LCD-5 / -7 | No audio hardware at all |
+| Generic `esp32-s3-5inch-rgb-001` | Only the "audio" variant of the board has the codec fitted (base variant leaves those pins on the FPC header) |
+
+Plug a small 4–8 Ω speaker into the header; USB power is enough for a beep.
+
+> Playing an **mp3 from the microSD card** is *not* supported: ESPHome can play audio from an HTTP URL or from files baked into the firmware, but it has no SD-card media source. Ask if you want an alarm mp3 embedded in flash instead.
+
+### Using a Google Nest / Chromecast speaker
+
+1. Add the **Google Cast** integration in Home Assistant (it auto-discovers Nest/Cast devices on your LAN) → your speaker becomes a `media_player` entity.
+2. In **Developer Tools → States** find its id (e.g. `media_player.nest_mini`) and put it in **Alarm Speaker**.
+3. Cast devices only play a **full, reachable URL**. Put an mp3 in Home Assistant's `config/www/` and use `http://<HA-IP>:8123/local/alarm.mp3` (use the IP, not `homeassistant.local`).
+4. Test first in **Developer Tools → Actions**: `media_player.play_media` with your entity and URL. If the speaker rings, the alarm will too.
+
+### Speaker auto-discovery (SCAN button)
+
+Instead of typing the entity id by hand, the alarm page can list every `media_player` in your Home Assistant. One-time setup:
+
+1. In Home Assistant open your **profile (bottom-left avatar) → Security → Long-lived access tokens → Create token**. Copy it — it is shown only once.
+2. Open the device's web page at `http://flight-radar.local` (or the device page in HA) and paste the token into **HA Token**. **HA URL** can stay empty — it defaults to `http://homeassistant.local:8123`; if the scan later reports `HA UNREACHABLE`, set it to your HA address by IP instead (e.g. `http://192.168.1.10:8123` — mDNS name resolution is unreliable on some networks). Both fields are saved to flash and survive reboots.
+3. Open the alarm page — it **scans automatically** on entry once the token is set (or press **SCAN** in the top bar). All speaker dropdowns fill with friendly names: the **DEF** dropdown in the top bar is the default speaker (used by any alarm without its own), and each alarm row ends with that alarm's own dropdown. Picking a speaker saves immediately. Manual entry still works too (entities **Alarm Speaker** and **Alarm 1–4 Speaker**; leave an alarm's entry empty to use the default).
+
+Troubleshooting: `SET HA TOKEN FIRST` = step 2 not done yet; `TOKEN INVALID` = the token is wrong or was revoked; `HA UNREACHABLE` = wrong HA URL / use the IP; `NO SPEAKERS FOUND` = HA has no `media_player` entities (add the Google Cast / Sonos / etc. integration first).
+
+> **Security note:** a long-lived token grants full access to your Home Assistant and is stored in the device's flash. Treat it like a password and keep the device on a trusted network — the firmware only uses it for this read-only speaker query.
+
+## Aircraft type silhouettes and specs
+
+Tap an aircraft and, if the data source reports its type, a green **type badge** (`B738`, `A320`, …) appears next to the callsign. **The badge is a button:** press it and the flight lines are replaced by
+
+- a bright-yellow top-down **silhouette**, **drawn to scale by real wingspan** — an A380 fills the box, a Cessna 172 is a speck next to it (floored at 32 px so the small ones stay visible);
+- manufacturer, model, **wingspan, length, MTOW, cruise speed**;
+- **registration, country of registry and engine series** (`B-5416 - China - 2 x CFM56`);
+- the **operator and its radio callsign** (`CHINA AIRLINES - DYNASTY`).
+
+Press it again to go back; selecting another aircraft, opening **SYS** or losing the target also returns to the flight view.
+
+- Everything is **compiled into the firmware** — no lookup, no network round-trip, works offline. About 1.3 MB of the ~5.8 MB free app partition.
+- 318 type designators, 107 drawings, 6004 operators and the full ICAO24 address allocation table.
+- The country comes from the aircraft's **ICAO24 (Mode S) address**, the operator from the **first three letters of the callsign** (ICAO Doc 8585) — both are offline table lookups.
+- A type the database does not know still shows its registration, country and operator, falls back to the type name the API sends, and gets a **generic silhouette chosen by ADS-B emitter category** (large / heavy / rotorcraft / …). That fallback is only a size class — the "heavy" one is a twinjet — so airframes the sprite sheet omits are drawn by `tools/make_local_silhouettes.py` instead (the whole 747 family, which pw-silhouettes does not cover).
+- **OpenSky does not report aircraft types**, so for that source the type is looked up **once per selected aircraft** from its ICAO24 address via [adsbdb.com](https://www.adsbdb.com/) (the same API as the route lookup) and cached. The badge appears a second or two after you tap the aircraft; airframes adsbdb does not know show no badge.
+- For helicopters the first line reads **ROTOR** — it is the main rotor diameter, not a wingspan.
+- Engines are the **series only** (`CFM56`, `PT6A`, `Trent 700`), not the exact variant.
+- Units follow the **UNIT** setting: metres/tonnes/km-h or feet/pounds/mph.
+- To refresh or extend the database, edit the files in `tools/data/` — `aircraft_specs.csv` (dimensions), `engines.csv`, `common_types.txt` (which types to include), `silhouette_alias.csv` (borrow a look-alike's drawing), `silhouettes/<ICAO>.png` (a drawing of our own, written by `tools/make_local_silhouettes.py`) — then run `python3 tools/make_aircraft_db.py`.
+
+## ATC mode
+
+Press the **ATC** button (in the top-right button row, between **ECHO** and **PWR**) to switch the radar from plane icons to an air-traffic-control style view; press again to instantly restore the default view.
+
+- Each aircraft becomes a small **green target square**. Tap it exactly like the plane icon to select/deselect (same `select_slot` behavior).
+- A thin line projects each aircraft's **position 2 minutes ahead** based on its current heading and ground speed.
+- A **dotted fading trail** follows behind, through its last few fetched positions (dots, so it can't be confused with the solid vector line).
+- Labels switch to two lines: callsign on top, `FL<flight level><climb arrow><speed>kts` below (`↑` climbing, `↓` descending, `=` level); the label auto-flips to the other side of the target when the velocity vector would run through it.
+- **Conflict alert (red):** any two aircraft within **5.5 km** horizontally *and* **300 m** vertically both turn red; if one of them is the selected aircraft it blinks white/red instead of solid white.
+- **Stale data (yellow):** if the data source hasn't updated an aircraft in over 60 s, its label turns yellow and gets a trailing `*`.
+- Selected aircraft (no conflict) stay white.
+- **Static video map:** ATC mode also bakes the `map_data.h` overlays into the base layer — airspace boundaries (CTR-class zones brighter blue, TMA/CTA dimmer), runways with **dashed extended centerlines**, airport squares with ICAO codes, and navaid/fix triangles with names. All of it disappears when ATC mode is switched off.
+- **Layer panel:** the **SYS** button has two amber tabs — **SYSTEM** (firmware version, hardware info + remaining OpenSky API quota, or the active free source when on airplanes.live / adsb.lol) and **ATC CONF**, where four toggles (**AIRSPACE / RUNWAY / AIRPORT / FIXES**) choose which map layers to draw (saved to NVS). The idle bottom-right panel keeps showing the local weather as usual.
+- **Route line (ROUTE):** a fifth toggle in **ATC CONF**. When on, each label grows a third line with the flight's **origin–destination** (e.g. `KHH-KIX`, or `ORD-ANC-TPE` with a stop), looked up per aircraft in the background and cached, so each callsign is fetched only once. The [VRS standing data](https://github.com/vradarserver/standing-data) served by adsb.lol comes first, [adsbdb.com](https://www.adsbdb.com/) only for flights it does not list. Lines appear as lookups complete (a few seconds); flights unknown to both simply show no third line. Saved to NVS like the other layer toggles.
+
+## Screenshots to Home Assistant
+
+Swipe **three fingers downward** anywhere on the screen to take a screenshot. The device snapshots the framebuffer, serves it at `http://flight-radar.local:8081/screenshot.bmp` (800×480 BMP) and fires the HA event `esphome.flight_radar_screenshot`. To save it automatically, add the **Downloader** integration in HA (set its directory, e.g. `/config/downloads`) and an automation:
+
+```yaml
+automation:
+  - alias: Save flight radar screenshot
+    trigger:
+      - platform: event
+        event_type: esphome.flight_radar_screenshot
+    action:
+      - service: downloader.download_file
+        data:
+          url: "http://flight-radar.local:8081/screenshot.bmp"
+          filename: "radar_{{ now().strftime('%Y%m%d_%H%M%S') }}.bmp"
+```
+
+You can also just open the URL in a browser. If the colors come out wrong (red/blue swapped), set `SHOT_SWAP_BYTES` to `1` in `radar_fetch.h` and re-flash.
+
+## Location presets
+
+Save up to six locations (latitude, longitude and range) and switch between them.
+
+- **On the panel:** open the coordinates screen. The **PRESET** list next to LAT/LON fills the
+  fields with a saved location; press **SET** to go there. **SAVE** stores what is in the fields
+  into the selected preset (or the first empty one when none is selected). **DEL** removes it.
+- **In the web UI / Home Assistant:** *Location Presets* lists what is saved in 1–6.
+  *Location Preset* switches to that number right away. *Save Location As* stores the current
+  location into preset 1–6. *Location Preset Name* renames the preset you are currently at
+  (it is empty when the current location is not a preset); clear it to delete the preset.
+- New presets are named after the nearest airport within 50 km (for example `VHHH`), or after the
+  coordinates when there is none.
+- Only the coordinates are saved. After switching, flights and weather update within seconds, but
+  the map outline downloads again (30 s to 2 min).
+
+## Using it outside Taiwan
+
+**You do not need to do anything for the map.** The firmware downloads the map tiles covering your own
+coordinates on first boot, from [flight-radar-maps](https://github.com/delphicchen/flight-radar-maps),
+and stores them in flash. A prebuilt image works anywhere; the screen shows
+`DOWNLOADING MAP` under the callsign while it fetches.
+
+**Set your timezone, though** — the clock defaults to Taipei. Tap the clock and pick it under
+**TIMEZONE** at the bottom of the alarm page, or use *Timezone* in the web UI. The easiest
+choice is **AUTO (BY LOCATION)**: the timezone is looked up from your coordinates (with the local
+weather, every 10 minutes) and daylight saving switches by itself — there is no separate DST
+setting, and the listed cities switch by themselves too. Otherwise choose a city in the same zone
+(e.g. Rome, Madrid, Amsterdam → PARIS or BERLIN).
+
+**A near-empty map is usually correct.** The tiles carry coastline, country, state and
+county/district lines and nothing else, so somewhere inland with no coast or state border
+nearby genuinely has very little to draw — at a small radar range that can come down to one
+or two county lines crossing the screen. Check the **SYS** page before assuming it broke: the
+`MAP` line reads `MAP 2t 3075p 46nr` — tiles stored, outline points stored, and points inside
+the current radar range. A healthy point count with a tiny `nr` means the map is fine and the
+range is just small, so turn the range up. `MAP none` is the real fault: nothing valid in the
+maps partition, i.e. the download or the flash write failed.
+
+The device re-downloads only when your coordinates (to one decimal place) or the detail level
+change, so raising the range past 100 km or 250 km fetches a coarser set once. To force a
+refresh after the hosted tiles have been regenerated, nudge the home latitude or longitude by
+0.1°, wait for `DOWNLOADING MAP` to finish, then set it back.
+
+The rest of this section is for **baking a map into your own build** instead — finer detail than
+the hosted tiles, your own boundary file, or airspace for a country the tiles do not cover
+(they carry no airspace outside Taiwan, because openAIP data is CC BY-NC and not ours to
+redistribute). `tools/make_map.py` still produces a `map_data.h`, but nothing includes it now:
+wire it back in yourself, or start from the [`pre-maptiles`](https://github.com/delphicchen/esp32_flight_radar/releases/tag/pre-maptiles)
+tag, which is the last version built around a compiled-in map.
+
+To regenerate hosted tiles instead, see `tools/make_tiles.py` and the tiles repo's README.
+
+```bash
+# Tokyo, up to 150 km range
+python tools/make_map.py --lat 35.6762 --lon 139.6503 --radius 150
+
+# London, 300 km, with state/province borders
+python tools/make_map.py --lat 51.5074 --lon -0.1278 --radius 300 --states
+```
+
+The script (pure Python, no packages needed) downloads [Natural Earth](https://www.naturalearthdata.com/) 1:10m coastline + country border data (public domain, cached in `tools/cache/`), clips it around your coordinates, simplifies it to roughly one radar pixel of detail, and overwrites `map_data.h`. Set `--radius` to the largest radar range you plan to use. Useful options: `--states` adds admin-1 borders (can be dense in some countries), `--geojson file.geojson` uses your own boundary file instead of downloading, `--tol` / `--max-points` control detail. The three layers are drawn at different brightness — coastline brightest, country borders mid, state borders dimmest — so a busy map still reads at a glance; a `--geojson` file of your own is always drawn as the brightest layer.
+
+The script also generates **ATC overlay data** (`AIRPORTS[]`, `RUNWAYS[]`, `FIXES[]`, `AIRSPACES[]`) into the same `map_data.h`. A complete run that produces everything at once:
+
+```bash
+# Taipei, 200 km: outline + airports & runways + navaids + 5-letter fixes + CTR/TMA airspaces
+python tools/make_map.py --lat 25.03 --lon 121.56 --radius 200 \
+    --countries TW --min-airport small --rwy-ext 15 \
+    --fixes-csv my_fixes.csv --openaip-key YOURKEY
+```
+
+| Flag | What it does |
+|------|--------------|
+| `--countries TW` | restrict airports/navaids to these ISO country codes (omit = everything in range) |
+| `--min-airport small` | also include small airfields (default `medium`; scheduled-service ones are always kept) |
+| `--rwy-ext 15` | runway centerline extension in km (default 10) |
+| `--fixes-csv my_fixes.csv` | add 5-letter AIP waypoints, one `NAME,lat,lon` per line |
+| `--openaip-key YOURKEY` | fetch CTR/TMA/CTA airspaces from [openAIP](https://www.openaip.net/) (free account, data CC BY-NC); alternatively `--airspace-geojson file.geojson` (features need `name` + `type` properties), `--airspace-types` picks the classes |
+| `--no-outline` | keep the `MAP_OUTLINE` already in the file (e.g. the stock g0v Taiwan outline), refresh overlays only |
+| `--no-airports` / `--no-fixes` | skip those overlays entirely |
+
+Airports, runways and navaids come from [OurAirports](https://ourairports.com/) open data (public domain, no key needed). Without an airspace source, `AIRSPACES[]` is simply empty. Note that openAIP coverage is community-maintained and varies a lot by region — Europe is dense, but **Taiwan has zero airspace data there**. For Taiwan the repo bundles `tools/taiwan_airspace.geojson` (FIR + 6 TMAs + 21 airport control zones), converted from the CAA eAIP ENR 2.1 with `tools/eaip_enr21_to_geojson.py` — that converter works on any IDS-AIRNAV-style eAIP ENR 2.1 page (handles coordinate lists, circles and arcs), so other un-covered countries can use the same route. The stock `map_data.h` was produced with:
+
+```bash
+python tools/make_map.py --lat 23.8 --lon 121.0 --radius 320 --countries TW --no-outline \
+    --airspace-geojson tools/taiwan_airspace.geojson
+```
+
+## 中文
+## 鬧鐘
+
+- 點**時鐘**開啟鬧鐘頁(4 組)。每組:啟用、點時間彈出大型捲輪選擇器設定時 / 分、選擇星期幾,列尾的下拉選單可(選擇性)指定該組專屬喇叭。
+- 在設定欄位填入 **Alarm Speaker**(Home Assistant 的 `media_player` 實體,例如 `media_player.living_room`),以及可選的 **Alarm Sound URL**(mp3)。
+- 在 Home Assistant 的裝置頁開啟「**允許此裝置執行 Home Assistant 動作**」,否則 ESP32 無法命令喇叭。
+- 鬧鐘響時,螢幕會出現 **SNOOZE 9m / DISMISS** 面板。聲音會**每 15 秒重播一次,直到你按下 DISMISS**,所以短音檔也能持續響。
+
+### LOCAL SPEAKER(板載喇叭的板子)
+
+板子上有音訊 codec 與喇叭座時,喇叭下拉選單的第一項會是 **LOCAL SPEAKER**。選它,鬧鐘就由板子自己發聲——不經 Home Assistant、不用權杖、不用網路。沒填 HA Token 時,清單裡也只有這一項。
+
+聲音是 RTTTL 合成音(每組三聲約 1 kHz 短鳴,約 9 秒,每 15 秒重播直到 DISMISS)。想換旋律直接改該板子 `boards/` 檔案裡的 `rtttl.play` 字串。
+
+哪些板子有:
+
+| 板子 | 板載喇叭 |
+|---|---|
+| Waveshare ESP32-P4-WIFI6-Touch-LCD-7B | **有** —— ES8311 codec + 功放,MX1.25 喇叭座 |
+| Waveshare ESP32-S3-Touch-LCD-5 / -7 | 完全沒有音訊硬體 |
+| 通用 `esp32-s3-5inch-rgb-001` | 只有「集成音頻播放款」焊了 codec(基礎款那幾支腳留在 FPC 排針上) |
+
+喇叭座接一顆 4–8 Ω 小喇叭即可,USB 供電足夠發出提示音。
+
+> **不支援**從 microSD 播 mp3:ESPHome 能播 HTTP URL 或燒進韌體的音檔,但沒有 SD 卡的媒體來源。若想把鬧鈴 mp3 包進 flash,跟我說。
+
+### 使用 Google Nest / Chromecast 喇叭
+
+1. 在 Home Assistant 新增 **Google Cast** 整合(會自動發現區網內的 Nest / Cast 裝置)→ 喇叭變成一個 `media_player` 實體。
+2. 到 **開發者工具 → 狀態** 找出它的 id(例如 `media_player.nest_mini`),填進 **Alarm Speaker**。
+3. Cast 裝置只吃**完整、連得到的 URL**。把 mp3 放到 HA 的 `config/www/`,網址用 `http://<HA的IP>:8123/local/alarm.mp3`(用 IP,不要用 `homeassistant.local`)。
+4. 先在 **開發者工具 → 動作** 用 `media_player.play_media` 帶入你的實體與網址測試;喇叭有響,鬧鐘就會響。
+
+### 自動搜尋喇叭(SCAN 鈕)
+
+不必手打 entity id,鬧鐘頁可以直接列出 HA 裡所有的 `media_player`。一次性設定:
+
+1. 在 Home Assistant 開啟**個人資料(左下角頭像)→ 安全性 → 長期存取權杖 → 建立權杖**,複製起來——它只會顯示這一次。
+2. 開啟裝置網頁 `http://flight-radar.local`(或 HA 的裝置頁),把權杖貼進 **HA Token**。**HA URL** 可以留空——預設 `http://homeassistant.local:8123`;若之後掃描顯示 `HA UNREACHABLE`,請改填 HA 的 IP(如 `http://192.168.1.10:8123`,mDNS 名稱解析在部分網路不可靠)。兩個欄位都會存進 flash,重開機不會消失。
+3. 開啟鬧鐘頁——權杖填好後**進頁會自動掃描**(也可按頂列的 **SCAN**)。所有喇叭下拉選單會列出友善名稱:頂列 **DEF** 選單是預設喇叭(沒有專屬喇叭的鬧鐘用它),每組鬧鐘列尾則是該組的專屬選單。挑了就立即存檔。仍然可以手動填寫(實體 **Alarm Speaker** 與 **Alarm 1–4 Speaker**;某組留空 = 用預設)。
+
+疑難排解:`SET HA TOKEN FIRST` = 還沒做第 2 步;`TOKEN INVALID` = 權杖錯誤或已撤銷;`HA UNREACHABLE` = HA URL 不對,改用 IP;`NO SPEAKERS FOUND` = HA 裡沒有任何 `media_player` 實體(先新增 Google Cast / Sonos 等整合)。
+
+> **安全性提醒:**長期權杖等同 HA 的完整存取權,且儲存在裝置 flash 中。請把它當密碼看待、讓裝置留在信任的內網;韌體只會用它做這個唯讀的喇叭查詢。
+
+## 機型輪廓與規格
+
+點選飛機後,若資料來源有提供機型,呼號旁會出現綠色的**機型徽章**(`B738`、`A320`…)。**這個徽章就是按鈕**,按下去原本的航班資訊會換成:
+
+- 亮黃色**俯視輪廓**,而且**依真實翼展等比縮放**——A380 佔滿整格,Cessna 172 只有一小塊(下限 32 px,免得小飛機糊掉);
+- 製造商、機型全名、**翼展、機身長度、最大起飛重量、巡航速度**;
+- **註冊號、註冊國、發動機系列**(`B-5416 - China - 2 x CFM56`);
+- **營運者與電台呼號**(`CHINA AIRLINES - DYNASTY`)。
+
+再按一次回到航班資訊;換選別台飛機、開啟 **SYS**、或目標飛出範圍也都會自動回到航班資訊。
+
+- 所有資料**預先編進韌體**——不查詢、不連網,離線可用。約佔 1.3 MB(app 分割區還有約 5.8 MB 可用)。
+- 收錄 318 個機型代碼、107 張輪廓、6004 家營運者,以及完整的 ICAO24 位址分配表。
+- 國籍是由該機的 **ICAO24(Mode S)位址**反查,營運者是由**呼號前三碼**(ICAO Doc 8585)反查,兩者都是離線查表。
+- 資料庫沒收錄的機型,一樣會顯示註冊號、國籍與營運者,機型名稱退用 API 傳來的字串,並依 **ADS-B 發射器類別**給一張通用輪廓(大型/重型/旋翼…)。但這種退路只分得出大小級距(「重型」那張是雙發),所以官方圖庫沒畫的機型改用 `tools/make_local_silhouettes.py` 自繪——747 全系列就是這樣補的。
+- **OpenSky 不提供機型**,所以這個來源改用該機的 ICAO24 位址向 [adsbdb.com](https://www.adsbdb.com/) 查(與起訖站同一個 API),**只查你選中的那一架**並快取。點選後一兩秒徽章才會浮現;adsbdb 查無資料的機身就不顯示徽章。
+- 直升機的第一行標示為 **ROTOR**,那是主旋翼直徑,不是翼展。
+- 發動機只列**主系列**(`CFM56`、`PT6A`、`Trent 700`),不列到變體。
+- 單位跟隨 **UNIT** 設定:公尺/公噸/km-h 或英尺/磅/mph。
+- 要更新或擴充資料庫,編輯 `tools/data/` 底下的檔案——`aircraft_specs.csv`(尺寸)、`engines.csv`(發動機)、`common_types.txt`(收錄哪些機型)、`silhouette_alias.csv`(借用外型相近機型的圖)、`silhouettes/<ICAO>.png`(自繪的圖,由 `tools/make_local_silhouettes.py` 產生)——再執行 `python3 tools/make_aircraft_db.py`。
+
+## ATC 模式
+
+按右上角按鈕列的 **ATC** 鈕(在 **ECHO** 與 **PWR** 之間)切換成航管風格畫面;再按一次立即還原成預設的飛機圖示畫面。
+
+- 每架飛機變成一個小小的**綠色目標方塊**,點擊方式跟飛機圖示一樣(照樣呼叫 `select_slot` 選取/取消選取)。
+- 一條細線依目前航向與地速,投射該機**2 分鐘後的推算位置**。
+- **點線漸淡軌跡**跟在機後,連向最近幾次抓取到的舊位置(點狀,不會與實線向量混淆)。
+- 標籤改成兩行:第一行呼號,第二行 `FL高度層+爬升箭頭+速度kts`(`↑` 爬升、`↓` 下降、`=` 平飛);向量線會穿過標籤時,標籤自動翻到目標另一側。
+- **衝突告警(紅色)**:任兩機水平距離 < **5.5 km** 且高度差 < **300 m** 時雙雙變紅;若其中一台是目前選取的飛機,改成白/紅交替閃爍而非純白。
+- **資料延遲(黃色)**:資料來源超過 60 秒沒更新該機資料,標籤變黃並在呼號後加 `*`。
+- 選取中且無衝突的飛機維持白色。
+- **靜態航圖(video map)**:ATC 模式同時把 `map_data.h` 的圖層烤進底圖——管制空域邊界(CTR 類亮藍、TMA/CTA 暗藍)、跑道與**虛線延伸中線**、機場方塊+ICAO 代碼、導航點三角+名稱。關閉 ATC 模式即全部消失。
+- **圖層面板**:**SYS** 鈕內有兩個 amber 色分頁——**SYSTEM**(韌體版本、硬體資訊+OpenSky API 當日剩餘額度;用免費來源時改顯示目前來源)與 **ATC CONF**,後者的四個開關(**AIRSPACE / RUNWAY / AIRPORT / FIXES**)設定要畫哪些航圖圖層(存 NVS)。右下閒置畫面維持顯示在地天氣,跟原本一樣。
+- **起訖站行(ROUTE)**:**ATC CONF** 的第五個開關。開啟後每個標籤多出第三行**起訖機場**(例 `KHH-KIX`,有中停時是 `ORD-ANC-TPE`),逐架在背景查詢並快取,同一呼號只查一次。先查 adsb.lol 提供的 [VRS standing data](https://github.com/vradarserver/standing-data),沒有的航班才問 [adsbdb.com](https://www.adsbdb.com/);查詢完成後幾秒內陸續浮現,兩邊都查無資料的航班就不顯示第三行。與其他圖層開關一樣存 NVS。
+
+## 截圖存到 Home Assistant
+
+在螢幕任意處**三指下滑**即截圖。裝置會快照 framebuffer、在 `http://flight-radar.local:8081/screenshot.bmp` 提供 800×480 BMP,並發出 HA 事件 `esphome.flight_radar_screenshot`。要自動存檔的話,在 HA 加入 **Downloader** 整合(設定下載目錄,例如 `/config/downloads`)並建立自動化:
+
+```yaml
+automation:
+  - alias: 存雷達截圖
+    trigger:
+      - platform: event
+        event_type: esphome.flight_radar_screenshot
+    action:
+      - service: downloader.download_file
+        data:
+          url: "http://flight-radar.local:8081/screenshot.bmp"
+          filename: "radar_{{ now().strftime('%Y%m%d_%H%M%S') }}.bmp"
+```
+
+也可以直接用瀏覽器開那個網址。若截圖顏色不對(紅藍對調),把 `radar_fetch.h` 的 `SHOT_SWAP_BYTES` 改成 `1` 重新燒錄。
+
+## 預設地點
+
+最多存 6 組地點(經緯度與範圍),隨時切換。
+
+- **面板:** 打開座標設定頁,LAT/LON 右邊的 **PRESET** 下拉會把存好的座標填進欄位,按 **SET**
+  生效。**SAVE** 把欄位裡的座標存進目前選的那組(沒選就存到第一個空格),**DEL** 刪除。
+- **網頁 / Home Assistant:** *Location Presets* 列出 1~6 組存了什麼;*Location Preset* 選編號
+  立刻切換;*Save Location As* 把目前座標存進第 1~6 組;*Location Preset Name* 改「目前所在」那組
+  的名稱(目前座標不屬於任何一組時是空的),清空即刪除。
+- 新存的地點自動以 50 km 內最近的機場命名(例如 `VHHH`),沒有機場就用座標。
+- 只存座標。切換後航班和天氣幾秒內更新,但海岸線地圖要重新下載(30 秒到 2 分鐘)。
+
+## 在台灣以外地區使用
+
+**地圖你什麼都不用做。** 韌體第一次開機就會依你的座標,從
+[flight-radar-maps](https://github.com/delphicchen/flight-radar-maps) 下載對應的圖磚存進 flash,
+預編韌體在任何地方都能用;抓取期間呼號下方會顯示 `DOWNLOADING MAP`。
+
+**但時區要自己設** —— 時鐘預設台北時間。點時鐘,在鬧鐘頁最下方的 **TIMEZONE** 選擇,
+或在網頁介面的 *Timezone* 改。最省事是選 **AUTO (BY LOCATION)**:依你的座標查時區(隨在地天氣
+每 10 分鐘更新),日光節約自動切換 —— 沒有另外的日光節約開關,清單上的城市也都會自動切換。
+不然就選同時區的城市(例:羅馬、馬德里 → PARIS 或 BERLIN)。
+
+**地圖看起來幾乎空白,通常是正常的。** 圖磚只有海岸線、國界、州/省界與縣市/郡界四種線,
+內陸地區附近沒有海岸也沒有州界時,本來就沒什麼可畫 —— 半徑設得小的時候,畫面上可能就只有
+一兩條郡界穿過去。認定它壞掉之前先看 **SYS** 頁:`MAP` 那行是 `MAP 2t 3075p 46nr`,依序為
+圖磚數、存下來的輪廓點數、目前雷達半徑內的點數。點數正常而 `nr` 很小,代表地圖沒問題、只是
+半徑太小,把半徑調大即可。真正的故障是 `MAP none` —— 分割區裡沒有有效地圖,下載或寫入失敗。
+
+只有座標(取到小數一位)或細節層級改變時才會重新下載,所以半徑跨過 100 km 或 250 km 會換一次
+較粗的圖磚。線上圖磚更新後想強制重抓,把家的緯度或經度調動 0.1° 以上,等 `DOWNLOADING MAP`
+跑完再改回來即可。
+
+以下這節是給**想把地圖烤進自己的編譯版**的人:需要比線上圖磚更細的細節、想用自己的邊界檔,
+或需要圖磚沒有涵蓋的空域(台灣以外沒有空域資料,因為 openAIP 是 CC BY-NC,我們不能代為散布)。
+`tools/make_map.py` 仍然會產生 `map_data.h`,但現在沒有任何地方 include 它 —— 你得自己接回去,
+或直接從 [`pre-maptiles`](https://github.com/delphicchen/esp32_flight_radar/releases/tag/pre-maptiles)
+這個 tag 出發,那是最後一個以編譯期地圖為主的版本。
+
+若是要重新產生線上圖磚,請看 `tools/make_tiles.py` 與圖磚 repo 的 README。
+
+```bash
+# 東京,最大半徑 150 km
+python tools/make_map.py --lat 35.6762 --lon 139.6503 --radius 150
+
+# 倫敦,300 km,加省/州界
+python tools/make_map.py --lat 51.5074 --lon -0.1278 --radius 300 --states
+```
+
+腳本(純 Python,免裝套件)會下載 [Natural Earth](https://www.naturalearthdata.com/) 1:10m 海岸線+國界資料(public domain,快取於 `tools/cache/`),裁切你座標周圍的範圍、簡化到約一個雷達像素的細節,然後覆寫 `map_data.h`。`--radius` 請設為你會用到的最大雷達半徑。常用選項:`--states` 加省/州界(部分國家會很密)、`--geojson file.geojson` 改用自備邊界檔不下載、`--tol` / `--max-points` 調細節。三種圖層會以不同亮度繪製——海岸線最亮、國界次之、州/省界最暗——線一多也還分得出主次;自備的 `--geojson` 邊界檔一律畫成最亮的那層。
+
+腳本同時會產生 **ATC 圖層資料**(`AIRPORTS[]`、`RUNWAYS[]`、`FIXES[]`、`AIRSPACES[]`)到同一個 `map_data.h`。一次產生全部資訊的完整範例:
+
+```bash
+# 台北 200 km:輪廓 + 機場/跑道 + 導航台 + 5 碼航點 + CTR/TMA 空域
+python tools/make_map.py --lat 25.03 --lon 121.56 --radius 200 \
+    --countries TW --min-airport small --rwy-ext 15 \
+    --fixes-csv my_fixes.csv --openaip-key YOURKEY
+```
+
+| 選項 | 作用 |
+|------|------|
+| `--countries TW` | 機場/導航台只保留這些 ISO 國碼(不給 = 範圍內全部) |
+| `--min-airport small` | 連小型機場也納入(預設 `medium`;有定期航班的一律保留) |
+| `--rwy-ext 15` | 跑道中線延伸公里數(預設 10) |
+| `--fixes-csv my_fixes.csv` | 匯入 AIP 的 5 碼航點,每行 `NAME,lat,lon` |
+| `--openaip-key YOURKEY` | 從 [openAIP](https://www.openaip.net/) 抓 CTR/TMA/CTA 空域(免費註冊;資料授權 CC BY-NC);也可改用 `--airspace-geojson file.geojson`(feature 需有 `name`+`type` 屬性),`--airspace-types` 選類別 |
+| `--no-outline` | 保留檔內既有的 `MAP_OUTLINE`(例如內附的 g0v 台灣輪廓),只更新圖層陣列 |
+| `--no-airports` / `--no-fixes` | 完全跳過該圖層 |
+
+機場、跑道、導航台資料來自 [OurAirports](https://ourairports.com/) 開放資料(public domain,免金鑰)。沒給空域來源時 `AIRSPACES[]` 就是空的。注意 openAIP 是社群維護、各地覆蓋差很多——歐洲很完整,但**台灣完全沒有空域資料**。台灣空域 repo 已內附 `tools/taiwan_airspace.geojson`(FIR + 6 個 TMA + 21 個機場管制空域),由 `tools/eaip_enr21_to_geojson.py` 從民航局 eAIP ENR 2.1 轉出——這個轉換器支援座標點列、圓、圓弧三種幾何,任何 IDS AIRNAV 系統的 eAIP 都適用,其他 openAIP 沒覆蓋的國家可走同樣路線。內附的 `map_data.h` 由這個指令產生:
+
+```bash
+python tools/make_map.py --lat 23.8 --lon 121.0 --radius 320 --countries TW --no-outline \
+    --airspace-geojson tools/taiwan_airspace.geojson
+```

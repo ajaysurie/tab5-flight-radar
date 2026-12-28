@@ -1,0 +1,17 @@
+# Copy to radar-m5-tab5-local.yaml (gitignored) to inject your Wi-Fi credentials
+# and custom home coordinates without modifying tracked files.
+#
+# Compile & flash:
+#   esphome run radar-m5-tab5-local.yaml
+
+packages:
+  base: !include radar-m5-tab5.yaml
+
+substitutions:
+  # Optional: override default home location (also editable on-screen in Settings)
+  default_lat: "40.6895"
+  default_lon: "-74.1745"
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password

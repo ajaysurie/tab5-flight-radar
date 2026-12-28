@@ -1,0 +1,536 @@
+# =====================================================================
+#  Board: M5Stack Tab5 (K145 — ST7123/ST7121 5.0" 1280x720 MIPI-DSI)
+#         ESP32-P4NRW32 (Dual-core RISC-V) + 32 MB HEX PSRAM + 16 MB Flash
+#         720x1280 portrait MIPI-DSI panel -> 1280x720 landscape via LVGL PPA
+#         ST7123 capacitive 10-pt touch (I2C 0x55, INT GPIO23, RST PI4IOE1 P5)
+#         ESP32-C6 Wi-Fi 6 co-processor over SDIO slot 1 (esp-hosted)
+#         Dual PI4IOE5V6408 I/O expanders (0x43, 0x44) on internal I2C (31/32)
+#         ES8388 DAC + NS4150B 1W Speaker + LiveATC MP3 streaming + Mixer
+#         INA226 battery gauge (0x41, 5 mOhm) + BMI270 IMU (0x68) auto-rotate
+#         microSD (SDMMC slot 0) + External Port A I2C (53/54)
+#
+#  Resolution / panel model / silicon rev come from radar-m5-tab5.yaml.
+# =====================================================================
+
+esphome:
+  includes:
+    - p4_restart.h          # Full digital-core RTC WDT reset on esp_restart() (prevents C6 SDIO hang after OTA)
+    - airport_cities.h      # Offline IATA/ICAO -> city name lookup for selected flight routes
+    - tab5_extras.h         # LiveATC audio UI, Zoom pill + pinch, Overhead/Heavy Spotter, Battery %, IMU flip
+  platformio_options:
+    build_flags:
+      - "-DSCREEN_W=${disp_w}"
+      - "-DSCREEN_H=${disp_h}"
+      - "-DRADAR_CANVAS=${radar_canvas}"
+      - "-DRADAR_DISPLAY_RGB=3"    # 3 = MIPI-DSI: screenshots read DPI framebuffer
+      - "-DSHOT_SWAP_BYTES=0"      # display & LVGL both little_endian -> native RGB565
+      - "-DRADAR_SHOT_ROT=90"      # matches lvgl: rotation: 90° (g_shot_flip swaps 90 <-> 270)
+      - "-DRADAR_LOCAL_SPK=1"      # onboard ES8388 + 1W speaker -> LOCAL SPEAKER alarm option
+      - "-DRADAR_SD_EXT=1"         # microSD mounted at /sdcard via sd_storage
+
+external_components:
+  - source:
+      type: local
+      path: components
+    components: [st7123, storage, sd_storage, mipi_dsi, lvgl, audio]
+
+esp32:
+  variant: esp32p4
+  watchdog_timeout: 30s
+  engineering_sample: ${p4_engineering_sample}
+  flash_size: 16MB
+  cpu_frequency: 360MHz
+  framework:
+    type: esp-idf
+    advanced:
+      disable_fatfs: false
+      include_builtin_idf_components: [fatfs]
+      execute_from_psram: true
+    sdkconfig_options:
+      CONFIG_CACHE_L2_CACHE_128KB: "n"
+      CONFIG_CACHE_L2_CACHE_256KB: "y"
+      CONFIG_ESP_HOSTED_MEMPOOL_PREFER_SPIRAM: "y"
+      CONFIG_MBEDTLS_INTERNAL_MEM_ALLOC: "n"
+      CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC: "y"
+      CONFIG_COMPILER_OPTIMIZATION_SIZE: "n"
+      CONFIG_COMPILER_OPTIMIZATION_PERF: "y"
+      CONFIG_FATFS_LFN_NONE: "n"
+      CONFIG_FATFS_LFN_HEAP: "y"
+      CONFIG_FATFS_MAX_LFN: "255"
+      CONFIG_SPIRAM_USE_MALLOC: "y"
+      CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP: "y"
+      CONFIG_MBEDTLS_DYNAMIC_BUFFER: "y"
+      CONFIG_MBEDTLS_ASYMMETRIC_CONTENT_LEN: "y"
+      CONFIG_LCD_DSI_ISR_CACHE_SAFE: "y"
+      CONFIG_MBEDTLS_HARDWARE_ECDSA_VERIFY: "${p4_hw_ecdsa}"
+
+psram:
+  mode: hex
+  speed: 200MHz
+
+# ---- Wi-Fi 6 / BLE co-processor (ESP32-C6 over SDIO slot 1) ----
+esp32_hosted:
+  variant: ESP32C6
+  active_high: true
+  clk_pin: GPIO12
+  cmd_pin: GPIO13
+  d0_pin: GPIO11
+  d1_pin: GPIO10
+  d2_pin: GPIO9
+  d3_pin: GPIO8
+  reset_pin: GPIO15
+  slot: 1
+
+# ---- I2C buses ----
+# bsp_bus (GPIO31/32): PI4IOE1 (0x43), PI4IOE2 (0x44), ST7123 (0x55), ES8388 (0x10), INA226 (0x41), BMI270 (0x68)
+# sens_i2c (GPIO53/54): external HY2.0-4P Port A for sensors_i2c.h (keeps sensor probe off 0x44 PI4IOE2)
+i2c:
+  - id: bsp_bus
+    sda: GPIO31
+    scl: GPIO32
+    frequency: 400kHz
+    scan: false
+  - id: sens_i2c
+    sda: GPIO53
+    scl: GPIO54
+    frequency: 400kHz
+    scan: false
+
+# ---- Dual PI4IOE5V6408 I/O Expanders ----
+pi4ioe5v6408:
+  - id: pi4ioe1
+    i2c_id: bsp_bus
+    address: 0x43
+  - id: pi4ioe2
+    i2c_id: bsp_bus
+    address: 0x44
+
+# ---- Power rails & peripheral control switches ----
+switch:
+  - platform: gpio
+    id: wifi_power
+    pin:
+      pi4ioe5v6408: pi4ioe2
+      number: 0
+    restore_mode: ALWAYS_ON
+    internal: true
+  - platform: gpio
+    id: wifi_ant_ext
+    pin:
+      pi4ioe5v6408: pi4ioe1
+      number: 0
+    restore_mode: ALWAYS_OFF
+    internal: true
+  - platform: gpio
+    id: ext_5v_power
+    pin:
+      pi4ioe5v6408: pi4ioe1
+      number: 2
+    restore_mode: ALWAYS_ON
+    internal: true
+  - platform: gpio
+    id: charge_enable
+    pin:
+      pi4ioe5v6408: pi4ioe2
+      number: 7
+    restore_mode: ALWAYS_ON
+    internal: true
+  - platform: gpio
+    id: spk_pa
+    pin:
+      pi4ioe5v6408: pi4ioe1
+      number: 1
+    restore_mode: ALWAYS_ON
+    internal: true
+
+# ---- Onboard INA226 Battery Monitor (2S 7.4V NP-F550, 5 mOhm shunt @ 0x41) ----
+sensor:
+  - platform: ina226
+    i2c_id: bsp_bus
+    address: 0x41
+    shunt_resistance: 0.005ohm
+    max_current: 8.192A
+    adc_averaging: 16
+    update_interval: 10s
+    bus_voltage:
+      id: battery_voltage
+      name: "Tab5 Battery Voltage"
+    current:
+      id: battery_current
+      name: "Tab5 Battery Current"
+  # BMI270 3-axis accelerometer for auto-rotate 180°
+  - platform: motion
+    motion_id: tab5_imu
+    type: acceleration_x
+    id: imu_ax
+    internal: true
+  - platform: motion
+    motion_id: tab5_imu
+    type: acceleration_y
+    id: imu_ay
+    internal: true
+  - platform: motion
+    motion_id: tab5_imu
+    type: acceleration_z
+    id: imu_az
+    internal: true
+
+# ---- Onboard BMI270 6-axis IMU (auto-rotate 180° with hysteresis) ----
+motion:
+  - platform: bmi270
+    id: tab5_imu
+    i2c_id: bsp_bus
+    address: 0x68
+    update_interval: 500ms
+
+# ---- microSD (native 4-bit SDMMC, slot 0; on-chip LDO ch4 @ 3.3V handled by sd_storage) ----
+sd_storage:
+  type: sd_mmc
+  id: tf_card
+  clk_pin: GPIO43
+  cmd_pin: GPIO44
+  data0_pin: GPIO39
+  data1_pin: GPIO40
+  data2_pin: GPIO41
+  data3_pin: GPIO42
+  slot: 0
+  mount_path: /sdcard
+
+# ---- Production logging (change level to DEBUG when diagnosing audio/I2C) ----
+logger:
+  level: INFO
+
+# ---- Onboard Audio: ES8388 DAC + Mixer + Resampler + LiveATC MP3 Player + RTTTL ----
+i2s_audio:
+  - id: i2s_out
+    i2s_mclk_pin: GPIO30
+    i2s_bclk_pin: GPIO27
+    i2s_lrclk_pin: GPIO29
+
+audio_dac:
+  - platform: es8388
+    id: es8388_dac
+    i2c_id: bsp_bus
+    address: 0x10
+
+select:
+  - platform: es8388
+    es8388_id: es8388_dac
+    dac_output:
+      id: es8388_dac_output
+      name: "Tab5 DAC Output"
+
+speaker:
+  - platform: i2s_audio
+    id: raw_spk
+    i2s_audio_id: i2s_out
+    dac_type: external
+    audio_dac: es8388_dac
+    i2s_dout_pin: GPIO26
+    sample_rate: 48000
+    bits_per_sample: 16bit
+    channel: mono
+    buffer_duration: 100ms
+  - platform: mixer
+    id: spk_mixer
+    output_speaker: raw_spk
+    num_channels: 1
+    task_stack_in_psram: true
+    source_speakers:
+      - id: media_src_spk
+        buffer_duration: 150ms
+      - id: ann_src_spk
+        buffer_duration: 150ms
+      - id: local_spk
+        buffer_duration: 100ms
+  - platform: resampler
+    id: atc_resampler
+    output_speaker: media_src_spk
+    task_stack_in_psram: true
+    buffer_duration: 150ms
+  - platform: resampler
+    id: rtttl_resampler
+    output_speaker: local_spk
+    task_stack_in_psram: true
+    buffer_duration: 100ms
+
+media_player:
+  - platform: speaker
+    id: atc_player
+    name: "Tab5 LiveATC Audio"
+    buffer_size: 8192
+    task_stack_in_psram: true
+    volume_min: 0.82
+    volume_max: 1.0
+    volume_initial: 1.0
+    media_pipeline:
+      speaker: atc_resampler
+      format: MP3
+    announcement_pipeline:
+      speaker: ann_src_spk
+      format: NONE
+    on_play:
+      - switch.turn_on: spk_pa
+      - lambda: |-
+          id(es8388_dac)->set_dac_output(es8388::DAC_OUTPUT_LINE1);
+          id(es8388_dac)->write_byte(es8388::ES8388_DACCONTROL24, 0x21);
+          id(es8388_dac)->write_byte(es8388::ES8388_DACCONTROL25, 0x21);
+          id(es8388_dac)->set_mute_off();
+
+rtttl:
+  id: alarm_tone
+  speaker: rtttl_resampler
+  gain: 1.0
+
+button:
+  - platform: template
+    name: "Tab5 Test Speaker"
+    id: tab5_test_spk_btn
+    on_press:
+      - lambda: |-
+          id(spk_pa).turn_on();
+          id(es8388_dac)->set_dac_output(es8388::DAC_OUTPUT_LINE1);
+          id(es8388_dac)->write_byte(es8388::ES8388_DACCONTROL24, 0x21);
+          id(es8388_dac)->write_byte(es8388::ES8388_DACCONTROL25, 0x21);
+          id(es8388_dac)->set_volume(1.0f);
+          id(es8388_dac)->set_mute_off();
+          uint8_t pwr = 0, c1 = 0, c2 = 0, c3 = 0, c4 = 0, c17 = 0, c20 = 0, c21 = 0, c24 = 0;
+          uint8_t dir = 0, out = 0, him = 0, inp = 0;
+          id(es8388_dac)->read_byte(es8388::ES8388_DACPOWER, &pwr);
+          id(es8388_dac)->read_byte(es8388::ES8388_DACCONTROL1, &c1);
+          id(es8388_dac)->read_byte(es8388::ES8388_DACCONTROL2, &c2);
+          id(es8388_dac)->read_byte(es8388::ES8388_DACCONTROL3, &c3);
+          id(es8388_dac)->read_byte(es8388::ES8388_DACCONTROL4, &c4);
+          id(es8388_dac)->read_byte(es8388::ES8388_DACCONTROL17, &c17);
+          id(es8388_dac)->read_byte(es8388::ES8388_DACCONTROL20, &c20);
+          id(es8388_dac)->read_byte(es8388::ES8388_DACCONTROL21, &c21);
+          id(es8388_dac)->read_byte(es8388::ES8388_DACCONTROL24, &c24);
+          id(pi4ioe1)->read_byte(0x03, &dir);
+          id(pi4ioe1)->read_byte(0x05, &out);
+          id(pi4ioe1)->read_byte(0x07, &him);
+          id(pi4ioe1)->read_byte(0x0F, &inp);
+          ESP_LOGI("tab5", "ES8388: fail=%d PWR=%02X C1=%02X C2=%02X C3=%02X C4=%02X C17=%02X C20=%02X C21=%02X C24=%02X",
+                   id(es8388_dac)->is_failed() ? 1 : 0, pwr, c1, c2, c3, c4, c17, c20, c21, c24);
+          ESP_LOGI("tab5", "PI4IOE1: DIR=%02X OUT=%02X HIM=%02X IN=%02X | raw_fail=%d mix_err=%d atc_cb=%d rng_cb=%d vol_cb=%d",
+                   dir, out, him, inp,
+                   id(raw_spk)->is_failed() ? 1 : 0,
+                   id(spk_mixer)->status_has_error() ? 1 : 0,
+                   tab5::g_on_atc_play != nullptr ? 1 : 0,
+                   tab5::g_on_range_set != nullptr ? 1 : 0,
+                   tab5::g_on_vol_set != nullptr ? 1 : 0);
+      - script.execute: tab5_spot_chime
+
+script:
+  # One-shot deterministic Tab5 init (wires ALL callbacks, configures ES8388 LINE1, builds LVGL overlay)
+  - id: tab5_init
+    mode: single
+    then:
+      - lambda: |-
+          if (tab5::g_built) return;
+          id(spk_pa).turn_on();
+          id(es8388_dac)->set_dac_output(es8388::DAC_OUTPUT_LINE1);
+          id(es8388_dac)->write_byte(es8388::ES8388_DACCONTROL24, 0x21);  // LOUT1 +4.5dB
+          id(es8388_dac)->write_byte(es8388::ES8388_DACCONTROL25, 0x21);  // ROUT1 +4.5dB
+          id(es8388_dac)->set_volume(tab5::g_vol);
+          id(es8388_dac)->set_mute_off();
+
+          tab5::g_get_imperial = []() -> bool { return id(units_imperial); };
+          tab5::g_get_range_km = []() -> float { return id(radar_range).state; };
+          tab5::g_on_range_set = [](float km) {
+            auto call = id(radar_range).make_call();
+            call.set_value(km);
+            call.perform();
+          };
+          tab5::g_on_select_ac = [](int idx) { id(select_slot).execute(idx); };
+          tab5::g_on_flip_set = [](bool flip) {
+            id(rot_flip) = flip;
+            id(disp_flip_apply).execute();
+          };
+          tab5::g_on_atc_play = [](const char *url) {
+            ESP_LOGI("tab5", "LiveATC play: %s", url);
+            id(alarm_tone).stop();  // Never let RTTTL collide with or tear down the LiveATC mixer
+            id(spk_pa).turn_on();
+            id(es8388_dac)->set_dac_output(es8388::DAC_OUTPUT_LINE1);
+            id(es8388_dac)->write_byte(es8388::ES8388_DACCONTROL24, 0x21);
+            id(es8388_dac)->write_byte(es8388::ES8388_DACCONTROL25, 0x21);
+            id(es8388_dac)->set_mute_off();
+            auto call = id(atc_player).make_call();
+            call.set_volume(tab5::g_vol);
+            call.set_media_url(url);
+            call.perform();
+          };
+          tab5::g_on_atc_stop = []() {
+            ESP_LOGI("tab5", "LiveATC stop");
+            auto call = id(atc_player).make_call();
+            call.set_command(media_player::MEDIA_PLAYER_COMMAND_STOP);
+            call.perform();
+          };
+          tab5::g_on_vol_set = [](float vol) {
+            auto call = id(atc_player).make_call();
+            call.set_volume(vol);
+            call.perform();
+            if (!tab5::g_atc_playing) id(tab5_atc_click).execute();
+          };
+          tab5::g_on_spot_chime = []() {
+            // Only chime when LiveATC is off so RTTTL stop() never interrupts the live ATC stream
+            if (!tab5::g_atc_playing) id(tab5_spot_chime).execute();
+          };
+
+          {
+            auto vc = id(atc_player).make_call();
+            vc.set_volume(tab5::g_vol);
+            vc.perform();
+          }
+
+          tab5::build(id(main_page)->obj,
+                      lv_obj_get_style_text_font(id(coords_label), LV_PART_MAIN),
+                      lv_obj_get_style_text_font(id(sel_l1), LV_PART_MAIN),
+                      lv_obj_get_style_text_font(id(cp_tinyfont_l), LV_PART_MAIN));
+          ESP_LOGI("tab5", "tab5_init complete: atc_cb=1 rng_cb=1 vol_cb=1");
+  - id: local_ring_start
+    mode: single
+    then:
+      - switch.turn_on: spk_pa
+      - rtttl.play: "radar:d=8,o=6,b=180:c,p,c,p,c,4p,c,p,c,p,c,4p,c,p,c,p,c,4p,c,p,c,p,c,4p,c,p,c,p,c,4p,c,p,c,p,c,4p,c,p,c,p,c,4p,c,p,c,p,c"
+  - id: local_ring_stop
+    mode: single
+    then:
+      - rtttl.stop:
+  # Crisp radar ping for Overhead / Heavy-Jet Spotter alerts (mixes over LiveATC!)
+  - id: tab5_spot_chime
+    mode: single
+    then:
+      - switch.turn_on: spk_pa
+      - rtttl.play: "spot:d=8,o=6,b=180:c,e,g,c7"
+  # Short radio-squelch confirmation chirp when tapping LIVE ATC
+  - id: tab5_atc_click
+    mode: single
+    then:
+      - switch.turn_on: spk_pa
+      - rtttl.play: "atc:d=32,o=6,b=240:a,p,e7"
+  # Settings page FLIP 180 button (90° <-> 270° landscape orientation, persisted in NVS)
+  - id: disp_flip_apply
+    mode: queued
+    then:
+      - lambda: |-
+          lv_obj_t *btn = (lv_obj_t *) id(flip_btn);
+          lv_obj_clear_flag(btn, LV_OBJ_FLAG_HIDDEN);
+          lv_obj_set_ext_click_area((lv_obj_t *) id(wifi_icon), 24);
+          const bool f = id(rot_flip);
+          if (f) lv_obj_add_state(btn, LV_STATE_CHECKED);
+          else   lv_obj_clear_state(btn, LV_STATE_CHECKED);
+          lv_obj_set_style_text_color(id(flip_btn_l), lv_color_hex(f ? 0x04180C : 0x00C060), 0);
+          g_shot_flip = f;
+      - if:
+          condition:
+            lambda: 'return id(rot_flip);'
+          then:
+            - lvgl.display.set_rotation: 270
+          else:
+            - lvgl.display.set_rotation: 90
+
+# ---- Periodic Tab5 updates (route city expansion, spotter, battery, zoom sync, IMU auto-rotate) ----
+interval:
+  - interval: 1s
+    then:
+      - lambda: |-
+          if (!tab5::g_built) {
+            id(tab5_init).execute();
+            return;
+          }
+          tab5::keep_foreground();
+          tab5::enhance_route_label(id(sel_route_l), id(info_on));
+          tab5::sync_zoom_label(id(radar_range).state, id(units_imperial));
+          tab5::autorot_tick(id(imu_ax).state, id(imu_ay).state, id(imu_az).state, id(rot_flip));
+  - interval: 3s
+    then:
+      - lambda: |-
+          if (!tab5::g_built) return;
+          tab5::update_battery(id(battery_voltage).state, id(battery_current).state);
+          tab5::spotter_scan(id(ac_cs), id(ac_lat), id(ac_lon), id(ac_alt), id(ac_ty),
+                             id(home_lat).state, id(home_lon).state, id(units_imperial));
+
+# ---- Backlight (GPIO22 LEDC PWM, active-high, 5 kHz per M5Tab5 BSP) ----
+output:
+  - platform: ledc
+    pin: GPIO22
+    id: bl_pwm
+    frequency: 5000Hz
+
+light:
+  - platform: monochromatic
+    id: backlight
+    output: bl_pwm
+    name: Backlight
+    restore_mode: RESTORE_DEFAULT_ON
+
+# ---- MIPI-DSI PHY power rail (LDO Channel 3 @ 2.5V per M5Tab5 BSP display.h) ----
+esp_ldo:
+  - channel: 3
+    voltage: 2.5V
+
+# ---- Display: ST7121/ST7123 720x1280 MIPI-DSI (rotated to 1280x720 landscape by LVGL) ----
+display:
+  - platform: mipi_dsi
+    id: main_display
+    model: ${tab5_panel_model}
+    reset_pin:
+      pi4ioe5v6408: pi4ioe1
+      number: 4
+    update_interval: never
+    auto_clear_enabled: false
+
+# ---- Touchscreen: ST7123 multi-point (I2C 0x55, INT GPIO23, RST PI4IOE1 P5) ----
+touchscreen:
+  - platform: st7123
+    id: my_touch
+    i2c_id: bsp_bus
+    address: 0x55
+    display: main_display
+    interrupt_pin: GPIO23
+    reset_pin:
+      pi4ioe5v6408: pi4ioe1
+      number: 5
+    update_interval: 50ms
+    touch_timeout: 50ms
+    on_touch:
+      - lambda: |-
+          if (!id(backlight).current_values.is_on()) {
+            id(wake_ms) = millis();
+            auto call = id(backlight).turn_on();
+            call.perform();
+            lv_obj_add_state((lv_obj_t *) id(pwr_btn), LV_STATE_CHECKED);
+            lv_obj_set_style_text_color(id(pwr_btn_l), lv_color_hex(0x04180C), 0);
+          }
+    # 2-finger pinch-to-zoom + 3-finger downward swipe -> screenshot
+    on_update:
+      - lambda: |-
+          tab5::on_touch_pinch(touches);
+          int n = (int) touches.size();
+          if (n >= 3) {
+            float mx = 0;
+            for (auto &tp : touches) mx += tp.x;
+            mx /= n;
+            if (!id(shot_armed)) {
+              id(shot_armed) = true;
+              id(shot_y0) = mx;
+              id(shot_ms) = millis();
+            } else {
+              float delta = id(rot_flip) ? (mx - id(shot_y0)) : (id(shot_y0) - mx);
+              if (delta > 70.0f && millis() - id(shot_ms) < 1500) {
+                id(shot_armed) = false;
+                id(take_screenshot).execute();
+              }
+            }
+          } else {
+            id(shot_armed) = false;
+          }
+    on_release:
+      - lambda: |-
+          id(shot_armed) = false;
+          tab5::g_pinch_active = false;
+
+# ---- LVGL: 90° landscape rotation + little_endian RGB565 ----
+lvgl:
+  rotation: 90°
+  byte_order: little_endian

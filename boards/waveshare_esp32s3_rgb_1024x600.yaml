@@ -1,0 +1,296 @@
+# =====================================================================
+#  Board: Waveshare ESP32-S3-Touch-LCD-5B
+#         ESP32-S3 (16 MB flash, 8 MB octal PSRAM)
+#         1024x600 parallel-RGB (EK9716/ST7262-class) panel + GT911 touch
+#
+#  The "5" (800x480) and "5B" (1024x600) share one PCB — only the panel
+#  and its timings differ (Waveshare selects them with a macro in
+#  waveshare_lcd_port.h). Pins below follow the published ESP32-S3-Touch-
+#  LCD-5 pin map; LCD reset/enable, backlight and touch-reset go through a
+#  CH422G I2C IO-expander (unlike the generic board's direct GPIO1).
+#
+#  >>> VERIFY on your unit: the RGB panel timings (porches / pclk) and the
+#      CH422G pin numbers vary between Waveshare revisions. Cross-check
+#      against your board's schematic / waveshare_lcd_port.h and tune the
+#      timings if the image tears or rolls. <<<
+#
+#  Resolution / radar geometry come from the substitutions in the entry
+#  file (radar-s3-5b.yaml).
+# =====================================================================
+
+# ---- Resolution-driven build flags for the C++ includes ----
+esphome:
+  platformio_options:
+    build_flags:
+      - "-DSCREEN_W=${disp_w}"
+      - "-DSCREEN_H=${disp_h}"
+      - "-DRADAR_CANVAS=${radar_canvas}"
+      # This board uses the `mipi_rgb` display driver (see below). Both it and
+      # rpi_dpi_rgb are parallel-RGB panels, so the framebuffer screenshot works
+      # on either -- value 2 just tells radar_fetch.h which wrapper class holds
+      # the esp_lcd panel handle.
+      - "-DRADAR_DISPLAY_RGB=2"   # 2 = parallel-RGB via mipi_rgb(截圖可用)
+      # 背光走 CH422G EXIO2(無 PWM)→ 亮度滑桿改控 LVGL 全螢幕暗化遮罩
+      - "-DRADAR_BL_PWM=0"
+      # microSD(TF)插槽:三指截圖除了 HTTP 之外另存一份到卡上。
+      # MOSI/CLK/MISO 是原生 GPIO(11/12/13,與 RGB 資料腳不衝突);CS 在 CH422G
+      # EXIO4,由下方的 sd_cs switch 開機拉低並保持,見 radar_fetch.h 的 RADAR_SD_SPI。
+      - "-DRADAR_SD_SPI=1"
+      - "-DRADAR_SD_HOST=SPI2_HOST"
+      - "-DRADAR_SD_MOSI=11"
+      - "-DRADAR_SD_CLK=12"
+      - "-DRADAR_SD_MISO=13"
+
+esp32:
+  board: esp32-s3-devkitc-1
+  flash_size: 16MB
+  cpu_frequency: 240MHz
+  framework:
+    type: esp-idf
+    advanced:
+      enable_idf_experimental_features: true   # 120MHz octal PSRAM
+      # microSD 要用 FATFS,而 ESPHome 對 IDF 建置做了兩層瘦身,兩層都要解:
+      #  1) fatfs 元件預設不編進去(DEFAULT_EXCLUDED_IDF_COMPONENTS)→ 缺 esp_vfs_fat.h
+      #  2) disable_fatfs 預設 true 會把 CONFIG_FATFS_VOLUME_COUNT 設成 0 → 掛不起來
+      disable_fatfs: false
+      include_builtin_idf_components: [fatfs]
+    sdkconfig_options:
+      CONFIG_SPIRAM_USE_MALLOC: "y"
+      # 17 = ESPHome 依實際元件算出的需求(11 TCP + 3 UDP + 3 TCP_LISTEN)。
+      # 設 16 會被警告 socket 不足,執行期可能 socket 耗盡。
+      CONFIG_LWIP_MAX_SOCKETS: "17"
+      # --- 1024x600 記憶體吃緊:把 WiFi/LWIP 緩衝與 TLS 握手記憶體挪出內部 RAM ---
+      # 症狀:esp-sha/esp-aes "Failed to allocate memory" → TLS 連線失敗、抓不到資料
+      CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP: "y"   # WiFi/LWIP 緩衝改配 PSRAM,釋放內部 RAM
+      CONFIG_MBEDTLS_DYNAMIC_BUFFER: "y"          # TLS 緩衝握手時才配、用完即釋放(降峰值)
+      CONFIG_MBEDTLS_ASYMMETRIC_CONTENT_LEN: "y"  # 收/發用不同大小,配合 dynamic buffer
+      CONFIG_MBEDTLS_SSL_MAX_CONTENT_LEN: "8192"  # 預設 16384;減半再省一半 TLS 緩衝
+      # 曾試 CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC(TLS 記憶體改配 PSRAM)來遷就
+      # LVGL 9 的 154KB 繪圖緩衝,結果只是把問題往下推:AES 硬體加速器碰到
+      # PSRAM 來源時要另配「內部 DMA 跳板緩衝」(esp_aes_dma_core.c),照樣
+      # 配不出來 → esp-aes: Failed to allocate memory、TLS 讀取 -0x0001。
+      # 正解是把繪圖緩衝壓回 77KB(見 components/lvgl 覆寫),故此選項已移除。
+      # 不要開 CONFIG_LCD_RGB_RESTART_IN_VSYNC:實測於本板無效——位移沒有消失,
+      # 反而因為每個 VBlank 重置 GDMA 通道而造成畫面嚴重抖動。
+      # 不要開 CONFIG_LCD_RGB_ISR_IRAM_SAFE:理論上它能修水平錯置(flash cache
+      # 停用期間 bounce buffer ISR 被擋 → permanent desync),但實測開機直接
+      # crash loop 進 safe mode:
+      #   Guru Meditation Error: Core 1 panic'ed (Cache error).
+      #   Cache disabled but cached memory region accessed
+      # 因為 ESPHome mipi_rgb 驅動的 ISR 呼叫鏈不是 IRAM-safe(callback/資料
+      # 不在 IRAM/DRAM),cache 一關 ISR 反而炸掉。要用它得先改驅動本身。
+      # --- 水平錯置/抖動:XIP from PSRAM(ISR_IRAM_SAFE 的正規替代)---
+      # 把程式碼+rodata 搬進 PSRAM 執行,flash 寫入(NVS/WiFi 校準)期間
+      # cache 不再停用 → bounce buffer 補充 ISR 不被擋 → 消除 permanent
+      # desync 的觸發源。不需改驅動。代價:韌體佔 ~2MB PSRAM、cache miss
+      # 改走 PSRAM 匯流排(LVGL 渲染已移入內部 SRAM,騰出了餘裕)。
+      CONFIG_SPIRAM_XIP_FROM_PSRAM: "y"
+
+# ---- 本地覆寫的元件(components/,各檔內有「本地覆寫」註解標明唯一改動點)----
+# psram    :停用溫感 timing 選項,保住 120MHz octal(詳下)
+# lvgl     :繪圖緩衝再減半到 1/16 螢幕並強制內部 SRAM——上游 2026.4+ 雖已會
+#            優先要內部 SRAM,但 buffer_size 最小只能到 1/8,那個大小會餓死 TLS
+# (曾試 mipi_rgb 覆寫加深 bounce buffer 10→20 行:對錯置/抖動皆無效——
+#  使用者實測「開機瞬間就偏、每次偏移量相同」,證明錯置是靜態時序問題而非
+#  underrun 累積,已撤回。)
+#
+# psram 覆寫的緣由:上游 ESPHome 在 octal + 120MHz + IDF >= 5.4 時會無條件開啟
+# CONFIG_SPIRAM_TIMING_TUNING_POINT_VIA_TEMPERATURE_SENSOR,而 IDF 的
+# psram_adjust_timing_point_via_tsens() 只支援 flash 廠商 ID 0xC8/0x20;本板
+# 不在名單 → 開機 init function failed (0x106) → 無限重開機。該選項無法用
+# sdkconfig_options 壓回 n(psram 元件的 to_code 在使用者選項之後執行,必定
+# 覆寫),所以改用 external_components 覆寫整個 psram 元件,只拿掉那一行。
+# components/psram/__init__.py 是 ESPHome 2026.6.5 的複本 + 該處註解掉;
+# 升級 ESPHome 後若上游已修好,刪掉 components/psram 與這段 external_components
+# 即可回到內建元件。
+external_components:
+  - source:
+      type: local
+      path: components
+    components: [psram, lvgl]
+
+# 120MHz octal 才餵得動 1024x600@60Hz(~73 MB/s);下方 display 的 pclk 需與此
+# 成對設定(52MHz ≈ 59.6 Hz)。若哪天必須退回 80MHz,pclk 要同時降到 30MHz。
+psram:
+  mode: octal
+  speed: 120MHz
+
+# ---- IO expander (LCD reset/enable, backlight, touch reset) ----
+i2c:
+  sda: GPIO8                    # GT911 + CH422G SDA
+  scl: GPIO9                    # GT911 + CH422G SCL
+  frequency: 400kHz
+
+ch422g:
+  - id: io_ex                   # CH422G — registers have fixed I2C addresses
+
+# ---- microSD 的 CS(CH422G EXIO4)----
+# 那條 SPI 上只有 SD 一個裝置,所以 CS 開機拉低就不必再動:restore_mode: ALWAYS_OFF
+# 會在 setup 時寫入 OFF(低電位),sdspi 那邊便以 SDSPI_SLOT_NO_CS 掛載。
+# 這樣可以完全避開「每次 SPI 交易都要透過 I2C 切 CS」的開銷與 GT911 觸控的匯流排競爭。
+switch:
+  - platform: gpio
+    id: sd_cs
+    internal: true
+    restore_mode: ALWAYS_OFF
+    pin:
+      ch422g: io_ex
+      number: 4
+
+# ---- Backlight ----
+# Waveshare routes the backlight through a CH422G pin (on/off, no PWM), so
+# `backlight` is a binary light here. The firmware's brightness slider then
+# acts as on/off. If your revision wires the backlight to a real PWM GPIO,
+# swap this for `output: ledc` + `light: monochromatic` (as the 800x480 board).
+output:
+  - platform: gpio
+    id: bl_output
+    pin:
+      ch422g: io_ex
+      number: 2                 # EXIO2 = panel enable / backlight (shared w/ display)
+      allow_other_uses: true
+
+light:
+  - platform: binary
+    id: backlight
+    output: bl_output
+    name: Backlight
+    restore_mode: RESTORE_DEFAULT_ON
+
+# ---- Touch (GT911, I2C, reset via CH422G) ----
+touchscreen:
+  - platform: gt911
+    id: my_touch
+    display: main_display
+    update_interval: 20ms
+    interrupt_pin: GPIO4        # GT911 INT
+    reset_pin:
+      ch422g: io_ex
+      number: 1                 # EXIO1 = touch reset (verify)
+    on_touch:
+      - lambda: |-
+          if (!id(backlight).current_values.is_on()) {
+            id(wake_ms) = millis();      // 剛喚醒,短時間內忽略 PWR 誤觸
+            auto call = id(backlight).turn_on();
+            call.perform();
+            lv_obj_add_state((lv_obj_t *) id(pwr_btn), LV_STATE_CHECKED);
+            lv_obj_set_style_text_color(id(pwr_btn_l), lv_color_hex(0x04180C), 0);
+          }
+    # 三指下滑 → 截圖(1.5 秒內平均 y 下移 70px 觸發一次)
+    on_update:
+      - lambda: |-
+          int n = (int) touches.size();
+          if (n >= 3) {
+            float my = 0;
+            for (auto &tp : touches) my += tp.y;
+            my /= n;
+            if (!id(shot_armed)) {
+              id(shot_armed) = true;
+              id(shot_y0) = my;
+              id(shot_ms) = millis();
+            } else if (my - id(shot_y0) > 70.0f && millis() - id(shot_ms) < 1500) {
+              id(shot_armed) = false;
+              id(take_screenshot).execute();
+            }
+          } else {
+            id(shot_armed) = false;
+          }
+    on_release:
+      - lambda: 'id(shot_armed) = false;'
+
+# ---- Display (parallel RGB, driven by LVGL) ----
+# NOTE: this board needs the `mipi_rgb` driver, added in ESPHome 2025.9.0.
+# Combined with the project-wide LVGL-v8 requirement (<= 2026.3.x, see README),
+# build this board with ESPHome in the 2025.9 – 2026.3 range (2026.3.x recommended).
+# Uses the newer `mipi_rgb` driver + ESPHome's built-in Waveshare panel model,
+# which carries the RGB pins (DE5/HSYNC46/VSYNC3/PCLK7 + data pins), the CH422G
+# reset(EXIO3)/enable(EXIO2) pins and the official 1024x600 timings. Unlike
+# `rpi_dpi_rgb` (pclk capped at 30 MHz -> only ~35 Hz here, visibly flickering),
+# `mipi_rgb` allows a higher pclk so the panel can run at ~60 Hz.
+#   H_total = 1024+30+145+170 = 1369 ; V_total = 600+2+23+12 = 637
+#
+# >>> 官方時序(waveshareteam/ESP32-S3-Touch-LCD-5 的
+#     examples/Arduino/examples/08_DrawColorBar/waveshare_lcd_port.h)<<<
+#   1024x600:HPW 30 / HBP 145 / HFP 170,VPW 2 / VBP 23 / VFP 12
+#            EXAMPLE_LCD_RGB_TIMING_FREQ_HZ = 16 MHz
+#   ESPHome 的 WAVESHARE-5-1024X600 model porch 值與官方逐字相同(已核對),
+#   所以 porch 不是問題來源;唯一被我們動過、且遠超官方的就是 pclk。
+#
+# pclk 有兩重影響:
+#  (a) 面板取樣正確性——超出面板驗證範圍會行首錯位(畫面整體水平偏移,
+#      開機即現、每次偏移量相同),更高則整幅撕裂。
+#      實測:40MHz 偏移;52MHz(加 XIP 後)完全撕裂;
+#      換 mipi_rgb 前的 rpi_dpi_rgb @ 30MHz 只閃爍、無偏移。
+#  (b) PSRAM 頻寬佔用 = 1024 x 600 x 2 bytes x refresh。
+#      繪圖緩衝進內部 SRAM 後,(b) 已不再是 UI 延遲的主要來源,
+#      所以 pclk 應以 (a) 為準——寧可低,不要超頻。
+#
+#   refresh = pclk / (H_total x V_total),H_total 1369 / V_total 637
+#   52 MHz -> 59.6 Hz(撕裂,勿用)
+#   40 MHz -> 45.9 Hz(有水平偏移,勿用)
+#   30 MHz -> 34.4 Hz  <- 目前選用;偏移應消失,代價是較明顯的閃爍
+#   16 MHz -> 18.3 Hz(官方值,閃爍會很嚴重)
+# 若 34.4 Hz 太閃:不要拉 pclk,改為收緊 porch 壓低 H/V_total
+# (官方 blanking 345 px 佔 1024 的 34%,偏寬),同樣 30MHz 可換到更高刷新率。
+display:
+  - platform: mipi_rgb
+    id: main_display
+    model: WAVESHARE-5-1024X600
+    update_interval: never
+    auto_clear_enabled: false
+    # 註:model WAVESHARE-5-1024X600 本身就定義 width=1024/height=600 與對應的
+    # porches(mipi_rgb/models/waveshare.py),所以這行其實是 no-op,留著只為明示。
+    dimensions: ${disp_w}x${disp_h}
+    pclk_frequency: 30MHz
+    reset_pin:
+      ch422g: io_ex
+      number: 3                 # EXIO3 = LCD reset
+    # EXIO2 is the shared panel-enable / backlight line. The display pulls it
+    # high to light the panel; the `backlight` light above also drives it so
+    # the PWR button can blank the screen. allow_other_uses lets both bind it.
+    enable_pin:
+      ch422g: io_ex
+      number: 2
+      allow_other_uses: true
+
+# ---- LVGL 繪圖緩衝(板子專屬,合併進 ui 套件的 lvgl: 區塊)----
+# 這裡設而不寫進 ui/ui_1024x600.yaml,是因為那個檔案由 tools/scale_layout.py
+# 自動生成,手改會被下次生成蓋掉。
+#
+# 不設時預設為 0,而 LVGL 9 版 lvgl_esphome.cpp 的邏輯是:
+#   frac=0 → 當成 1(全螢幕)→ 1024*600*2 = 1.2MB 緩衝
+#   且 `buffer_frac_ >= MIN_BUFFER_FRAC/2`(即 >= 4)不成立 → 跳過內部 SRAM
+#   嘗試,直接配到 PSRAM。
+# 結果每次渲染要 PSRAM 寫一次(draw buffer)+ 搬一次(→ framebuffer)= 2.4MB
+# PSRAM 流量,還要跟面板 DMA 搶匯流排。
+#
+# ESPHome 2026.4+ 的 LVGL 9 元件已內建「先要內部 SRAM、失敗才退 PSRAM」
+# (buffer_frac >= 4 時),這部分不必再覆寫;但它把 buffer_size 量化成
+# 1/1、1/2、1/4、1/8,19% 以下一律 frac=8,最小只到 1/8。
+#
+# buffer_size: 12% → frac=8 → 1024*600/8*2 ≈ 154KB,而 154KB 的內部 SRAM
+# 會把 TLS 餓死(實測 alloc(4770) 失敗 → 握手 -0x7F00)。試過改讓 TLS 配
+# PSRAM,結果換成 AES 硬體加速器配不到內部 DMA 跳板緩衝(esp-aes: Failed to
+# allocate memory),等於把問題往下推一層。
+#
+# 所以照 LVGL 8 分支的結論:components/lvgl 覆寫在元件內再減半一次 →
+# 1/16 螢幕 = 77KB,並明確要求 MALLOC_CAP_INTERNAL。三種大小的實測取捨:
+#   154KB(1/8) 渲染最快、但餓死 TLS
+#    77KB(1/16)兩者兼得 ← 採用(與 main 的 LVGL 8 分支同一設定,便於比較)
+#    38KB(1/32)TLS 健康但 32 段 flush 的開銷讓慢操作暴增
+# 開機 log 會印 "draw buffer 76800 bytes in internal SRAM (1/16 screen)";
+# 若印 "falling back" 表示內部 RAM 不足、退回 PSRAM(不會開不了機)。
+lvgl:
+  buffer_size: 12%
+
+# ---- 鬧鐘本地發聲:這片板子沒有音訊硬體 ----
+# common/core.yaml 的 fire_alarm/hush_alarm 會無條件呼叫這兩個 script,所以每片
+# board 都要有;沒喇叭的板子留空實作,鬧鐘目標清單也不會出現 LOCAL SPEAKER
+# (由 -DRADAR_LOCAL_SPK 控制,見 alarm.h)。
+script:
+  - id: local_ring_start
+    then:
+      - lambda: '// 無板載喇叭'
+  - id: local_ring_stop
+    then:
+      - lambda: '// 無板載喇叭'

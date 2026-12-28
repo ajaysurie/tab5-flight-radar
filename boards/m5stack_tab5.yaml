@@ -16,6 +16,7 @@ esphome:
   includes:
     - p4_restart.h          # Full digital-core RTC WDT reset on esp_restart() (prevents C6 SDIO hang after OTA)
     - airport_cities.h      # Offline IATA/ICAO -> city name lookup for selected flight routes
+    - tab5_companion.h      # Optional Companion API (Auto-Tune ATC, FAA status bar, aircraft metadata + HW JPEG photos)
     - tab5_extras.h         # LiveATC audio UI, Zoom pill + pinch, Overhead/Heavy Spotter, Battery %, IMU flip
   platformio_options:
     build_flags:
@@ -262,7 +263,7 @@ media_player:
     task_stack_in_psram: true
     volume_min: 0.82
     volume_max: 1.0
-    volume_initial: 1.0
+    volume_initial: 0.8
     media_pipeline:
       speaker: atc_resampler
       format: MP3
@@ -273,14 +274,14 @@ media_player:
       - switch.turn_on: spk_pa
       - lambda: |-
           id(es8388_dac)->set_dac_output(es8388::DAC_OUTPUT_LINE1);
-          id(es8388_dac)->write_byte(es8388::ES8388_DACCONTROL24, 0x21);
-          id(es8388_dac)->write_byte(es8388::ES8388_DACCONTROL25, 0x21);
+          id(es8388_dac)->write_byte(es8388::ES8388_DACCONTROL24, 0x1E);
+          id(es8388_dac)->write_byte(es8388::ES8388_DACCONTROL25, 0x1E);
           id(es8388_dac)->set_mute_off();
 
 rtttl:
   id: alarm_tone
   speaker: rtttl_resampler
-  gain: 1.0
+  gain: 0.45
 
 button:
   - platform: template
@@ -290,9 +291,9 @@ button:
       - lambda: |-
           id(spk_pa).turn_on();
           id(es8388_dac)->set_dac_output(es8388::DAC_OUTPUT_LINE1);
-          id(es8388_dac)->write_byte(es8388::ES8388_DACCONTROL24, 0x21);
-          id(es8388_dac)->write_byte(es8388::ES8388_DACCONTROL25, 0x21);
-          id(es8388_dac)->set_volume(1.0f);
+          id(es8388_dac)->write_byte(es8388::ES8388_DACCONTROL24, 0x1E);
+          id(es8388_dac)->write_byte(es8388::ES8388_DACCONTROL25, 0x1E);
+          id(es8388_dac)->set_volume(tab5::g_vol);
           id(es8388_dac)->set_mute_off();
           uint8_t pwr = 0, c1 = 0, c2 = 0, c3 = 0, c4 = 0, c17 = 0, c20 = 0, c21 = 0, c24 = 0;
           uint8_t dir = 0, out = 0, him = 0, inp = 0;
@@ -319,6 +320,23 @@ button:
                    tab5::g_on_range_set != nullptr ? 1 : 0,
                    tab5::g_on_vol_set != nullptr ? 1 : 0);
       - script.execute: tab5_spot_chime
+  - platform: template
+    name: "Tab5 Next Aircraft"
+    id: tab5_next_ac_btn
+    on_press:
+      - lambda: |-
+          const int n = (int) id(ac_cs).size();
+          if (n <= 0) return;
+          int cur = -1;
+          for (int k = 0; k < n; k++) {
+            if (!id(sel_cs_g).empty() && id(ac_cs)[k] == id(sel_cs_g)) { cur = k; break; }
+          }
+          int next = (cur + 1) % n;
+          id(select_slot).execute(next);
+          ESP_LOGI("tab5", "Cycle aircraft -> slot %d/%d (%s) heap=%uK psram=%uK",
+                   next, n, id(ac_cs)[next].c_str(),
+                   (unsigned) (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
+                   (unsigned) (heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
 
 script:
   # One-shot deterministic Tab5 init (wires ALL callbacks, configures ES8388 LINE1, builds LVGL overlay)
@@ -329,8 +347,8 @@ script:
           if (tab5::g_built) return;
           id(spk_pa).turn_on();
           id(es8388_dac)->set_dac_output(es8388::DAC_OUTPUT_LINE1);
-          id(es8388_dac)->write_byte(es8388::ES8388_DACCONTROL24, 0x21);  // LOUT1 +4.5dB
-          id(es8388_dac)->write_byte(es8388::ES8388_DACCONTROL25, 0x21);  // ROUT1 +4.5dB
+          id(es8388_dac)->write_byte(es8388::ES8388_DACCONTROL24, 0x1E);  // LOUT1 0dB (clean, avoids BOD peak)
+          id(es8388_dac)->write_byte(es8388::ES8388_DACCONTROL25, 0x1E);  // ROUT1 0dB
           id(es8388_dac)->set_volume(tab5::g_vol);
           id(es8388_dac)->set_mute_off();
 
@@ -351,8 +369,8 @@ script:
             id(alarm_tone).stop();  // Never let RTTTL collide with or tear down the LiveATC mixer
             id(spk_pa).turn_on();
             id(es8388_dac)->set_dac_output(es8388::DAC_OUTPUT_LINE1);
-            id(es8388_dac)->write_byte(es8388::ES8388_DACCONTROL24, 0x21);
-            id(es8388_dac)->write_byte(es8388::ES8388_DACCONTROL25, 0x21);
+            id(es8388_dac)->write_byte(es8388::ES8388_DACCONTROL24, 0x1E);
+            id(es8388_dac)->write_byte(es8388::ES8388_DACCONTROL25, 0x1E);
             id(es8388_dac)->set_mute_off();
             auto call = id(atc_player).make_call();
             call.set_volume(tab5::g_vol);
@@ -375,6 +393,20 @@ script:
             // Only chime when LiveATC is off so RTTTL stop() never interrupts the live ATC stream
             if (!tab5::g_atc_playing) id(tab5_spot_chime).execute();
           };
+          tab5::g_on_auto_tune = []() {
+            float lat = id(home_lat).state;
+            float lon = id(home_lon).state;
+            if (!id(sel_cs_g).empty()) {
+              for (size_t k = 0; k < id(ac_cs).size(); k++) {
+                if (id(ac_cs)[k] == id(sel_cs_g) && k < id(ac_lat).size() && k < id(ac_lon).size()) {
+                  lat = id(ac_lat)[k];
+                  lon = id(ac_lon)[k];
+                  break;
+                }
+              }
+            }
+            tab5_comp::request_tune(lat, lon, true);
+          };
 
           {
             auto vc = id(atc_player).make_call();
@@ -382,11 +414,14 @@ script:
             vc.perform();
           }
 
+          tab5_comp::configure("${companion_api_url}", "${companion_airports}");
+          tab5_comp::start();
           tab5::build(id(main_page)->obj,
                       lv_obj_get_style_text_font(id(coords_label), LV_PART_MAIN),
                       lv_obj_get_style_text_font(id(sel_l1), LV_PART_MAIN),
                       lv_obj_get_style_text_font(id(cp_tinyfont_l), LV_PART_MAIN));
-          ESP_LOGI("tab5", "tab5_init complete: atc_cb=1 rng_cb=1 vol_cb=1");
+          ESP_LOGI("tab5", "tab5_init complete: atc_cb=1 rng_cb=1 vol_cb=1 comp=%d",
+                   tab5_comp::enabled() ? 1 : 0);
   - id: local_ring_start
     mode: single
     then:
@@ -442,6 +477,19 @@ interval:
           tab5::enhance_route_label(id(sel_route_l), id(info_on));
           tab5::sync_zoom_label(id(radar_range).state, id(units_imperial));
           tab5::autorot_tick(id(imu_ax).state, id(imu_ay).state, id(imu_az).state, id(rot_flip));
+          uint32_t sel_hex = 0;
+          if (!id(sel_cs_g).empty()) {
+            for (size_t k = 0; k < id(ac_cs).size() && k < id(ac_hex).size(); k++) {
+              if (id(ac_cs)[k] == id(sel_cs_g)) { sel_hex = id(ac_hex)[k]; break; }
+            }
+          }
+          bool media_playing = (id(atc_player).state == media_player::MEDIA_PLAYER_STATE_PLAYING);
+          bool wifi_ok = (wifi::global_wifi_component != nullptr && wifi::global_wifi_component->is_connected());
+          tab5::sync_companion(wifi_ok,
+                               id(home_lat).state, id(home_lon).state,
+                               id(sel_cs_g), sel_hex,
+                               id(info_on), id(list_on), id(spec_on),
+                               media_playing);
   - interval: 3s
     then:
       - lambda: |-

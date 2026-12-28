@@ -42,6 +42,11 @@ substitutions:
   default_data_src: "2"        # index 2 = "ADSB.LOL" (free, no API key required)
   default_units_imperial: "true"  # US aviation units: ft / kt / mi / °F
 
+  # Optional Tab5 Companion API (e.g. self-hosted Live Flight Garden / SkyTune backend)
+  # Leave empty ("") for standalone operation using the built-in LiveATC feeds.
+  companion_api_url: ""
+  companion_airports: "EWR,JFK,LGA,TEB"
+
   # Font sizes scaled x1.5 from 800x480 base (f_value/f_clock_xl/f_date = 7B x1.2)
   f_small: "33"
   f_mid: "42"

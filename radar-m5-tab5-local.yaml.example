@@ -1,5 +1,5 @@
-# Copy to radar-m5-tab5-local.yaml (gitignored) to inject your Wi-Fi credentials
-# and custom home coordinates without modifying tracked files.
+# Copy to radar-m5-tab5-local.yaml (gitignored) to inject your Wi-Fi credentials,
+# custom home coordinates, and optional Companion API without modifying tracked files.
 #
 # Compile & flash:
 #   esphome run radar-m5-tab5-local.yaml
@@ -11,6 +11,12 @@ substitutions:
   # Optional: override default home location (also editable on-screen in Settings)
   default_lat: "40.6895"
   default_lon: "-74.1745"
+
+  # Optional: Companion API base URL for Auto-Tune LiveATC, FAA status bar,
+  # rich aircraft metadata, and 240x120 hardware-decoded aircraft photos.
+  # Leave empty ("") for fully standalone operation.
+  companion_api_url: ""
+  companion_airports: "EWR,JFK,LGA,TEB"
 
 wifi:
   ssid: !secret wifi_ssid

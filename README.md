@@ -23,7 +23,12 @@ A live retro-ATC desktop flight radar for the **M5Stack Tab5 (`K145`, ESP32-P4 +
 - **Sensors:** `INA226` 2S NP-F550 battery monitor (`0x41`, 5 mΩ shunt), `BMI270` 6-axis IMU (`0x68`), `microSD` (4-bit SDMMC slot 0)
 
 ### Tab5 Additions Beyond Upstream
-- **Standalone LiveATC bar** (`LIVE ATC` | channel cycler | `V-` | `V+` | `SPOT ON`) with volume OSD (`VOL xx%`) and customizable Icecast MP3 stations in `tab5_extras.h`
+- **Standalone LiveATC bar** (`LIVE ATC` | channel cycler | `V-` | `V+` | `SPOT ON`) with volume OSD (`VOL xx%`), automatic backup URL failover, and customizable Icecast MP3 stations in `tab5_extras.h`
+- **Optional Companion API (`tab5_companion.h`)** — set `companion_api_url` in your local overlay to unlock:
+  - **Auto-Tune (`AUTO`)** — automatically discovers the nearest LiveATC tower/ground/approach/ATIS feeds for your coordinates (or the selected aircraft's location) via `GET /api/tab5/tune?lat&lon`
+  - **Live FAA Delay & METAR Status Bar** — compact color-coded airport summary (`GET /api/tab5/status?airports=...`)
+  - **Rich Aircraft Metadata & Special Tags** — operator, registration, model, and `[MILITARY]` / `[POLICE]` / `[MEDEVAC]` / `[GOV]` / `[HEAVY]` highlights (`GET /api/tab5/aircraft?hex&cs`)
+  - **Hardware-Decoded Aircraft Photos** — 240×120 baseline JPEGs (`GET /api/tab5/photo?hex`) decoded directly on the ESP32-P4 JPEG engine (`esp_driver_jpeg`) with source credit (`airport-data.com`)
 - **On-screen Zoom Pill (`- | range | +`) + 2-finger pinch-to-zoom** (10 / 20 / 40 / 75 / 150 / 250 mi)
 - **Overhead (<4 mi) & Heavy/Military/Heli (<12 mi) Spotter Banner** (tap banner to lock onto aircraft; chime plays when radio is off)
 - **Live INA226 Battery % & Voltage Badge** next to the top-right Wi-Fi status icon

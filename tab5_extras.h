@@ -1,11 +1,13 @@
 #pragma once
 // M5Stack Tab5 Flight Radar enhancements:
-//   1. LiveATC streaming audio controls (EWR TWR / EWR APP / EWR DEP / JFK TWR) + Volume
+//   1. LiveATC streaming audio controls (+ optional Companion API Auto-Tune & backup failover)
 //   2. On-screen Zoom (- / range / +) + 2-finger pinch-to-zoom
 //   3. Overhead (<4 mi) & Heavy/Rare/Military/Heli (<12 mi) Spotter Banner + Radar Chime
 //   4. INA226 2S NP-F550 real battery % & charging badge next to Wi-Fi icon
-//   5. BMI270 auto-rotate 180° (90° <-> 270°) with 2s hysteresis
+//   5. BMI270 auto-rotate 180° (90° <-> 270°, off by default)
 //   6. Full city-name route expansion via airport_cities.h
+//   7. Optional Companion API overlays: FAA delay/METAR bar, operator/reg/special tags,
+//      and hardware-decoded 240x120 aircraft photos with attribution
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -15,26 +17,32 @@
 #include "esphome/core/hal.h"
 #include "esphome/core/log.h"
 #include "lvgl.h"
+#include "tab5_companion.h"
 
 namespace tab5 {
 
 static const char *const TAG = "tab5";
 
-// ---- Verified live HTTP MP3 LiveATC streams (s1-fmt2.liveatc.net) ----
+// ---- Built-in fallback HTTP MP3 LiveATC streams (s1-fmt2.liveatc.net) ----
 struct AtcFeed {
-  const char *label;
-  const char *url;
+  std::string label;
+  std::string freq;
+  std::string url;
+  std::string backup;
 };
 
-static constexpr AtcFeed ATC_FEEDS[] = {
-    {"EWR TWR",  "http://s1-fmt2.liveatc.net/kewr_twr"},
-    {"EWR ATIS", "http://s1-fmt2.liveatc.net/kewr_atis"},
-    {"EWR APP",  "http://s1-fmt2.liveatc.net/kewr_app_n"},
-    {"EWR DEP",  "http://s1-fmt2.liveatc.net/kewr_dep"},
-    {"JFK TWR",  "http://s1-fmt2.liveatc.net/kjfk_twr"},
-    {"JFK GND",  "http://s1-fmt2.liveatc.net/kjfk_gnd"},
-};
-static constexpr int ATC_FEED_N = (int) (sizeof(ATC_FEEDS) / sizeof(ATC_FEEDS[0]));
+static inline std::vector<AtcFeed> default_feeds() {
+  return {
+      {"EWR TWR",  "118.3",   "http://s1-fmt2.liveatc.net/kewr_twr",   "http://s1-fmt2.liveatc.net/kewr_twr_sf1"},
+      {"EWR ATIS", "134.825", "http://s1-fmt2.liveatc.net/kewr_atis",  ""},
+      {"EWR APP",  "",        "http://s1-fmt2.liveatc.net/kewr_app_n", "http://s1-fmt2.liveatc.net/kewr_app_final"},
+      {"EWR DEP",  "119.2",   "http://s1-fmt2.liveatc.net/kewr_dep",   ""},
+      {"JFK TWR",  "119.1",   "http://s1-fmt2.liveatc.net/kjfk_twr",   ""},
+      {"JFK GND",  "121.9",   "http://s1-fmt2.liveatc.net/kjfk_gnd",   ""},
+  };
+}
+
+inline std::vector<AtcFeed> g_feeds = default_feeds();
 
 // ---- Zoom stops (stored internally as km; cleanly align to 10/20/40/75/150/250 mi) ----
 static constexpr float ZOOM_KM[] = {16.0f, 32.0f, 64.0f, 120.0f, 240.0f, 400.0f};
@@ -63,9 +71,14 @@ static inline bool is_heavy_or_rare(const std::string &t) {
 inline bool g_built = false;
 inline bool g_atc_playing = false;
 inline int g_atc_idx = 0;
-inline float g_vol = 1.00f;         // User volume 0.20..1.00 (mapped to ES8388 0.82..1.00 = -17..0 dB)
+inline float g_vol = 0.80f;         // User volume 0.20..1.00 (mapped to ES8388 0.82..1.00 = -17..0 dB)
 inline bool g_spotter_on = true;
 inline bool g_autorot_on = false;   // OFF by default so tilting Tab5 never causes unintended flips
+
+// LiveATC failover state
+inline uint32_t g_atc_start_ms = 0;
+inline bool g_atc_tried_backup = false;
+inline int g_atc_fail_hops = 0;
 
 // Callbacks wired from boards/m5stack_tab5.yaml
 inline void (*g_on_atc_play)(const char *url) = nullptr;
@@ -75,6 +88,7 @@ inline void (*g_on_range_set)(float km) = nullptr;
 inline void (*g_on_spot_chime)() = nullptr;
 inline void (*g_on_select_ac)(int idx) = nullptr;
 inline void (*g_on_flip_set)(bool flip) = nullptr;
+inline void (*g_on_auto_tune)() = nullptr;
 inline bool (*g_get_imperial)() = nullptr;
 inline float (*g_get_range_km)() = nullptr;
 
@@ -82,6 +96,8 @@ inline float (*g_get_range_km)() = nullptr;
 inline lv_obj_t *g_atc_btn = nullptr;
 inline lv_obj_t *g_atc_btn_l = nullptr;
 inline lv_obj_t *g_ch_btn_l = nullptr;
+inline lv_obj_t *g_auto_btn = nullptr;
+inline lv_obj_t *g_auto_btn_l = nullptr;
 inline lv_obj_t *g_spot_btn = nullptr;
 inline lv_obj_t *g_spot_btn_l = nullptr;
 inline lv_obj_t *g_zoom_lbl = nullptr;
@@ -91,6 +107,28 @@ inline lv_obj_t *g_spot_banner_l = nullptr;
 inline uint32_t g_spot_hide_ms = 0;
 inline int g_spot_ac_idx = -1;
 inline uint32_t g_vol_toast_until_ms = 0;
+
+// Companion API widgets
+inline lv_obj_t *g_meta_lbl = nullptr;       // Operator / Reg / Model / Special tag (or tuned airport)
+inline lv_obj_t *g_faa_lbl = nullptr;        // Live FAA delay + METAR status bar
+inline lv_obj_t *g_photo_card = nullptr;     // PiP 240x120 target photo card (bottom-right of radar)
+inline lv_obj_t *g_photo_img = nullptr;
+inline lv_obj_t *g_photo_credit_l = nullptr;
+inline lv_obj_t *g_photo_close_l = nullptr;
+inline lv_image_dsc_t g_photo_dsc{};
+
+// Companion API sync tracking
+inline uint32_t g_seen_tune_seq = 0;
+inline uint32_t g_seen_status_seq = 0;
+inline uint32_t g_seen_ac_seq = 0;
+inline uint32_t g_seen_photo_seq = 0;
+inline bool g_home_tuned = false;
+inline float g_last_tune_lat = 0.0f;
+inline float g_last_tune_lon = 0.0f;
+inline std::string g_tune_summary;
+inline std::string g_cur_sel_hex;
+inline bool g_photo_dismissed = false;
+inline bool g_photo_ready_for_sel = false;
 
 // Deduplication ring buffer for recently alerted callsigns (10 min cooldown)
 struct SeenAlert {
@@ -114,22 +152,32 @@ static inline void mark_alerted(const std::string &cs, uint32_t now) {
 }
 
 // ---- UI Refresh helpers ----
-inline void show_vol_toast() {
+inline const AtcFeed &cur_feed() {
+  if (g_feeds.empty()) g_feeds = default_feeds();
+  if (g_atc_idx < 0 || g_atc_idx >= (int) g_feeds.size()) g_atc_idx = 0;
+  return g_feeds[g_atc_idx];
+}
+
+inline void show_ch_toast(const char *msg, uint32_t duration_ms = 1600UL) {
   if (!g_ch_btn_l) return;
+  lv_label_set_text(g_ch_btn_l, msg);
+  g_vol_toast_until_ms = millis() + duration_ms;
+}
+
+inline void show_vol_toast() {
   int pct = (int) lroundf(g_vol * 100.0f);
   if (pct < 20) pct = 20;
   if (pct > 100) pct = 100;
   char b[16];
   snprintf(b, sizeof(b), "VOL %d%%", pct);
-  lv_label_set_text(g_ch_btn_l, b);
-  g_vol_toast_until_ms = millis() + 1600UL;
+  show_ch_toast(b, 1600UL);
 }
 
 inline void sync_atc_ui() {
   if (!g_atc_btn || !g_atc_btn_l || !g_ch_btn_l) return;
   if (g_vol_toast_until_ms == 0 || millis() > g_vol_toast_until_ms) {
     g_vol_toast_until_ms = 0;
-    lv_label_set_text(g_ch_btn_l, ATC_FEEDS[g_atc_idx].label);
+    lv_label_set_text(g_ch_btn_l, cur_feed().label.c_str());
   }
   if (g_atc_playing) {
     lv_obj_set_style_bg_color(g_atc_btn, lv_color_hex(0xE8A020), 0);
@@ -142,6 +190,13 @@ inline void sync_atc_ui() {
     lv_obj_set_style_text_color(g_atc_btn_l, lv_color_hex(0x00C060), 0);
     lv_label_set_text(g_atc_btn_l, "LIVE ATC");
   }
+}
+
+inline void start_current_feed(bool reset_hops = true) {
+  g_atc_start_ms = millis();
+  g_atc_tried_backup = false;
+  if (reset_hops) g_atc_fail_hops = 0;
+  if (g_on_atc_play) g_on_atc_play(cur_feed().url.c_str());
 }
 
 inline void sync_spot_ui() {
@@ -183,7 +238,6 @@ inline void zoom_step(int dir) {
   int next = best + dir;
   if (next < 0) next = 0;
   if (next >= ZOOM_N) next = ZOOM_N - 1;
-  // If user manually typed a value between stops, ensure we actually step
   if (next == best && dir < 0 && cur > ZOOM_KM[0] + 1.0f) next = 0;
   if (next == best && dir > 0 && cur < ZOOM_KM[ZOOM_N - 1] - 1.0f) next = ZOOM_N - 1;
   float target = ZOOM_KM[next];
@@ -252,50 +306,89 @@ inline void build(lv_obj_t *main_page, const lv_font_t *f_small, const lv_font_t
                   const lv_font_t *f_tiny) {
   if (g_built || !main_page) return;
   g_built = true;
-  ESP_LOGI(TAG, "Building Tab5 overlay widgets on main_page=%p", (void *) main_page);
+  ESP_LOGI(TAG, "Building Tab5 overlay widgets on main_page=%p (companion=%d)",
+           (void *) main_page, tab5_comp::enabled() ? 1 : 0);
 
-  // 1. LiveATC + Volume + Spotter Control Bar (y=662..706, x=724..1262, width=538)
+  // 1. LiveATC + Auto-Tune (when companion enabled) + Volume + Spotter Bar (y=662..706, x=724..1262)
   const int by = 662, bh = 44;
-  g_atc_btn = mk_btn(main_page, 724, by, 142, bh, "LIVE ATC", f_tiny, &g_atc_btn_l);
+  if (tab5_comp::enabled()) {
+    g_atc_btn = mk_btn(main_page, 724, by, 104, bh, "LIVE ATC", f_tiny, &g_atc_btn_l);
+    lv_obj_t *ch_btn = mk_btn(main_page, 834, by, 122, bh, cur_feed().label.c_str(), f_tiny, &g_ch_btn_l);
+    lv_obj_set_style_border_color(ch_btn, lv_color_hex(0xB07818), 0);
+    lv_obj_set_style_text_color(g_ch_btn_l, lv_color_hex(0xFFD24A), 0);
+    lv_obj_add_event_cb(ch_btn, [](lv_event_t *) {
+      g_vol_toast_until_ms = 0;
+      g_atc_idx = (g_atc_idx + 1) % (int) g_feeds.size();
+      sync_atc_ui();
+      if (g_atc_playing) start_current_feed(true);
+    }, LV_EVENT_CLICKED, nullptr);
+
+    g_auto_btn = mk_btn(main_page, 962, by, 72, bh, "AUTO", f_tiny, &g_auto_btn_l);
+    lv_obj_set_style_border_color(g_auto_btn, lv_color_hex(0x00A8CC), 0);
+    lv_obj_set_style_text_color(g_auto_btn_l, lv_color_hex(0x4DE8FF), 0);
+    lv_obj_add_event_cb(g_auto_btn, [](lv_event_t *) {
+      show_ch_toast("TUNING..", 4000UL);
+      if (g_on_auto_tune) g_on_auto_tune();
+    }, LV_EVENT_CLICKED, nullptr);
+
+    lv_obj_t *vd_btn = mk_btn(main_page, 1040, by, 50, bh, "V-", f_tiny);
+    lv_obj_add_event_cb(vd_btn, [](lv_event_t *) {
+      g_vol = fmaxf(0.20f, g_vol - 0.20f);
+      ESP_LOGI(TAG, "Volume -> %.0f%%", g_vol * 100.0f);
+      if (g_on_vol_set) g_on_vol_set(g_vol);
+      show_vol_toast();
+    }, LV_EVENT_CLICKED, nullptr);
+
+    lv_obj_t *vu_btn = mk_btn(main_page, 1096, by, 50, bh, "V+", f_tiny);
+    lv_obj_add_event_cb(vu_btn, [](lv_event_t *) {
+      g_vol = fminf(1.00f, g_vol + 0.20f);
+      ESP_LOGI(TAG, "Volume -> %.0f%%", g_vol * 100.0f);
+      if (g_on_vol_set) g_on_vol_set(g_vol);
+      show_vol_toast();
+    }, LV_EVENT_CLICKED, nullptr);
+
+    g_spot_btn = mk_btn(main_page, 1152, by, 110, bh, "SPOT ON", f_tiny, &g_spot_btn_l);
+  } else {
+    g_atc_btn = mk_btn(main_page, 724, by, 142, bh, "LIVE ATC", f_tiny, &g_atc_btn_l);
+    lv_obj_t *ch_btn = mk_btn(main_page, 872, by, 142, bh, cur_feed().label.c_str(), f_tiny, &g_ch_btn_l);
+    lv_obj_set_style_border_color(ch_btn, lv_color_hex(0xB07818), 0);
+    lv_obj_set_style_text_color(g_ch_btn_l, lv_color_hex(0xFFD24A), 0);
+    lv_obj_add_event_cb(ch_btn, [](lv_event_t *) {
+      g_vol_toast_until_ms = 0;
+      g_atc_idx = (g_atc_idx + 1) % (int) g_feeds.size();
+      sync_atc_ui();
+      if (g_atc_playing) start_current_feed(true);
+    }, LV_EVENT_CLICKED, nullptr);
+
+    lv_obj_t *vd_btn = mk_btn(main_page, 1020, by, 56, bh, "V-", f_tiny);
+    lv_obj_add_event_cb(vd_btn, [](lv_event_t *) {
+      g_vol = fmaxf(0.20f, g_vol - 0.20f);
+      ESP_LOGI(TAG, "Volume -> %.0f%%", g_vol * 100.0f);
+      if (g_on_vol_set) g_on_vol_set(g_vol);
+      show_vol_toast();
+    }, LV_EVENT_CLICKED, nullptr);
+
+    lv_obj_t *vu_btn = mk_btn(main_page, 1082, by, 56, bh, "V+", f_tiny);
+    lv_obj_add_event_cb(vu_btn, [](lv_event_t *) {
+      g_vol = fminf(1.00f, g_vol + 0.20f);
+      ESP_LOGI(TAG, "Volume -> %.0f%%", g_vol * 100.0f);
+      if (g_on_vol_set) g_on_vol_set(g_vol);
+      show_vol_toast();
+    }, LV_EVENT_CLICKED, nullptr);
+
+    g_spot_btn = mk_btn(main_page, 1144, by, 118, bh, "SPOT ON", f_tiny, &g_spot_btn_l);
+  }
+
   lv_obj_add_event_cb(g_atc_btn, [](lv_event_t *) {
     g_atc_playing = !g_atc_playing;
     sync_atc_ui();
     if (g_atc_playing) {
-      if (g_on_atc_play) g_on_atc_play(ATC_FEEDS[g_atc_idx].url);
+      start_current_feed(true);
     } else {
       if (g_on_atc_stop) g_on_atc_stop();
     }
   }, LV_EVENT_CLICKED, nullptr);
 
-  lv_obj_t *ch_btn = mk_btn(main_page, 872, by, 142, bh, ATC_FEEDS[0].label, f_tiny, &g_ch_btn_l);
-  lv_obj_set_style_border_color(ch_btn, lv_color_hex(0xB07818), 0);
-  lv_obj_set_style_text_color(g_ch_btn_l, lv_color_hex(0xFFD24A), 0);
-  lv_obj_add_event_cb(ch_btn, [](lv_event_t *) {
-    g_vol_toast_until_ms = 0;
-    g_atc_idx = (g_atc_idx + 1) % ATC_FEED_N;
-    sync_atc_ui();
-    if (g_atc_playing && g_on_atc_play) {
-      g_on_atc_play(ATC_FEEDS[g_atc_idx].url);
-    }
-  }, LV_EVENT_CLICKED, nullptr);
-
-  lv_obj_t *vd_btn = mk_btn(main_page, 1020, by, 56, bh, "V-", f_tiny);
-  lv_obj_add_event_cb(vd_btn, [](lv_event_t *) {
-    g_vol = fmaxf(0.20f, g_vol - 0.20f);
-    ESP_LOGI(TAG, "Volume -> %.0f%%", g_vol * 100.0f);
-    if (g_on_vol_set) g_on_vol_set(g_vol);
-    show_vol_toast();
-  }, LV_EVENT_CLICKED, nullptr);
-
-  lv_obj_t *vu_btn = mk_btn(main_page, 1082, by, 56, bh, "V+", f_tiny);
-  lv_obj_add_event_cb(vu_btn, [](lv_event_t *) {
-    g_vol = fminf(1.00f, g_vol + 0.20f);
-    ESP_LOGI(TAG, "Volume -> %.0f%%", g_vol * 100.0f);
-    if (g_on_vol_set) g_on_vol_set(g_vol);
-    show_vol_toast();
-  }, LV_EVENT_CLICKED, nullptr);
-
-  g_spot_btn = mk_btn(main_page, 1144, by, 118, bh, "SPOT ON", f_tiny, &g_spot_btn_l);
   lv_obj_add_event_cb(g_spot_btn, [](lv_event_t *) {
     g_spotter_on = !g_spotter_on;
     sync_spot_ui();
@@ -328,7 +421,7 @@ inline void build(lv_obj_t *main_page, const lv_font_t *f_small, const lv_font_t
   lv_obj_set_ext_click_area(zin, 8);
   lv_obj_add_event_cb(zin, [](lv_event_t *) { zoom_step(-1); }, LV_EVENT_CLICKED, nullptr);
 
-  // 3. Battery % Badge next to top-right Wi-Fi icon (x=1102, y=22, w=114)
+  // 3. Battery % Badge next to top-right Wi-Fi icon (x=1094, y=22, w=122)
   g_batt_lbl = lv_label_create(main_page);
   lv_obj_set_pos(g_batt_lbl, 1094, 22);
   lv_obj_set_width(g_batt_lbl, 122);
@@ -360,23 +453,283 @@ inline void build(lv_obj_t *main_page, const lv_font_t *f_small, const lv_font_t
     if (g_spot_ac_idx >= 0 && g_on_select_ac) g_on_select_ac(g_spot_ac_idx);
   }, LV_EVENT_CLICKED, nullptr);
 
+  // 5. Companion API UI overlays (created only when companion_api_url is configured)
+  if (tab5_comp::enabled()) {
+    // 5a. Operator / Reg / Model / Special tag line (y=570, right below sel_l4 y=536..564)
+    g_meta_lbl = lv_label_create(main_page);
+    lv_obj_set_pos(g_meta_lbl, 728, 570);
+    lv_obj_set_width(g_meta_lbl, 530);
+    lv_label_set_long_mode(g_meta_lbl, LV_LABEL_LONG_SCROLL_CIRCULAR);
+    lv_obj_set_style_text_font(g_meta_lbl, f_tiny, 0);
+    lv_obj_set_style_text_color(g_meta_lbl, lv_color_hex(0x9AE6B4), 0);
+    lv_label_set_text(g_meta_lbl, "");
+
+    // 5b. Live FAA Delay + METAR Flight-Category Status Bar (y=596, right above status_label y=626)
+    g_faa_lbl = lv_label_create(main_page);
+    lv_obj_set_pos(g_faa_lbl, 728, 596);
+    lv_obj_set_width(g_faa_lbl, 530);
+    lv_label_set_long_mode(g_faa_lbl, LV_LABEL_LONG_SCROLL_CIRCULAR);
+    lv_obj_set_style_text_font(g_faa_lbl, f_tiny, 0);
+    lv_obj_set_style_text_color(g_faa_lbl, lv_color_hex(0x00E66E), 0);
+    lv_label_set_text(g_faa_lbl, "");
+
+    // 5c. Target Aircraft Photo PiP Card (bottom-right of radar, clear of zoom pill & FL legend)
+    g_photo_card = lv_obj_create(main_page);
+    lv_obj_set_pos(g_photo_card, 400, 550);
+    lv_obj_set_size(g_photo_card, 248, 152);
+    lv_obj_clear_flag(g_photo_card, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(g_photo_card, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_radius(g_photo_card, 6, 0);
+    lv_obj_set_style_bg_color(g_photo_card, lv_color_hex(0x040C08), 0);
+    lv_obj_set_style_bg_opa(g_photo_card, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(g_photo_card, 2, 0);
+    lv_obj_set_style_border_color(g_photo_card, lv_color_hex(0x00A050), 0);
+    lv_obj_set_style_pad_all(g_photo_card, 0, 0);
+
+    g_photo_img = lv_image_create(g_photo_card);
+    lv_obj_set_pos(g_photo_img, 2, 2);
+    lv_obj_set_size(g_photo_img, 240, 120);
+
+    g_photo_credit_l = lv_label_create(g_photo_card);
+    lv_obj_set_pos(g_photo_credit_l, 4, 124);
+    lv_obj_set_width(g_photo_credit_l, 212);
+    lv_label_set_long_mode(g_photo_credit_l, LV_LABEL_LONG_CLIP);
+    lv_obj_set_style_text_font(g_photo_credit_l, f_tiny, 0);
+    lv_obj_set_style_text_color(g_photo_credit_l, lv_color_hex(0x6E8273), 0);
+    lv_label_set_text(g_photo_credit_l, "airport-data.com");
+
+    g_photo_close_l = lv_label_create(g_photo_card);
+    lv_obj_set_pos(g_photo_close_l, 222, 124);
+    lv_obj_set_width(g_photo_close_l, 20);
+    lv_obj_set_style_text_align(g_photo_close_l, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_obj_set_style_text_font(g_photo_close_l, f_tiny, 0);
+    lv_obj_set_style_text_color(g_photo_close_l, lv_color_hex(0x9AE6B4), 0);
+    lv_label_set_text(g_photo_close_l, "x");
+
+    lv_obj_add_flag(g_photo_card, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_event_cb(g_photo_card, [](lv_event_t *) {
+      g_photo_dismissed = true;
+      lv_obj_add_flag(g_photo_card, LV_OBJ_FLAG_HIDDEN);
+    }, LV_EVENT_CLICKED, nullptr);
+  }
+
   sync_atc_ui();
   sync_spot_ui();
   if (g_get_range_km) sync_zoom_label(g_get_range_km(), g_get_imperial ? g_get_imperial() : true);
 }
 
-// Keep our overlay controls above aircraft markers (called periodically)
+// Keep our overlay controls above aircraft markers (called every 1s)
 inline void keep_foreground() {
   if (!g_built) return;
   if (g_vol_toast_until_ms != 0 && millis() > g_vol_toast_until_ms) {
     g_vol_toast_until_ms = 0;
-    if (g_ch_btn_l) lv_label_set_text(g_ch_btn_l, ATC_FEEDS[g_atc_idx].label);
+    if (g_ch_btn_l) lv_label_set_text(g_ch_btn_l, cur_feed().label.c_str());
   }
   if (g_spot_banner && !lv_obj_has_flag(g_spot_banner, LV_OBJ_FLAG_HIDDEN)) {
     if (millis() > g_spot_hide_ms) {
       lv_obj_add_flag(g_spot_banner, LV_OBJ_FLAG_HIDDEN);
     } else {
       lv_obj_move_foreground(g_spot_banner);
+    }
+  }
+  if (g_photo_card && !lv_obj_has_flag(g_photo_card, LV_OBJ_FLAG_HIDDEN)) {
+    lv_obj_move_foreground(g_photo_card);
+  }
+}
+
+// ---- LiveATC Failover Watcher (retries backup URL, then next feed if stream drops) ----
+inline void check_atc_failover(bool player_playing) {
+  if (!g_atc_playing) return;
+  uint32_t elapsed = millis() - g_atc_start_ms;
+  if (player_playing) {
+    if (elapsed > 15000UL) g_atc_fail_hops = 0;
+    return;
+  }
+  // Give a newly started feed 5s to connect before triggering failover
+  if (elapsed < 5000UL) return;
+
+  const AtcFeed &f = cur_feed();
+  if (!g_atc_tried_backup && !f.backup.empty()) {
+    g_atc_tried_backup = true;
+    g_atc_start_ms = millis();
+    ESP_LOGW(TAG, "LiveATC %s stalled -> trying backup %s", f.label.c_str(), f.backup.c_str());
+    show_ch_toast("BACKUP", 1500UL);
+    if (g_on_atc_play) g_on_atc_play(f.backup.c_str());
+    return;
+  }
+  if (g_atc_fail_hops < (int) g_feeds.size() - 1) {
+    g_atc_fail_hops++;
+    g_atc_idx = (g_atc_idx + 1) % (int) g_feeds.size();
+    g_vol_toast_until_ms = 0;
+    sync_atc_ui();
+    ESP_LOGW(TAG, "LiveATC failover -> next feed %s", cur_feed().label.c_str());
+    start_current_feed(false);
+    return;
+  }
+  ESP_LOGW(TAG, "LiveATC: all %d feeds failed, stopping", (int) g_feeds.size());
+  g_atc_playing = false;
+  sync_atc_ui();
+  if (g_on_atc_stop) g_on_atc_stop();
+}
+
+// ---- Companion API LVGL Sync (called every 1s from main loop, zero blocking) ----
+inline void sync_companion(bool wifi_up, float home_lat, float home_lon,
+                           const std::string &sel_cs, uint32_t sel_hex_num,
+                           bool info_on, bool list_on, bool spec_on,
+                           bool player_playing) {
+  check_atc_failover(player_playing);
+  if (!tab5_comp::enabled() || !g_built) return;
+
+  tab5_comp::set_wifi_up(wifi_up);
+
+  // 1. Trigger initial home Auto-Tune on Wi-Fi connect or when home coordinates move > ~1.5mi
+  if (wifi_up && (!g_home_tuned || fabsf(home_lat - g_last_tune_lat) > 0.02f ||
+                  fabsf(home_lon - g_last_tune_lon) > 0.02f)) {
+    g_home_tuned = true;
+    g_last_tune_lat = home_lat;
+    g_last_tune_lon = home_lon;
+    tab5_comp::request_tune(home_lat, home_lon, false);
+  }
+
+  // 2. Consume Auto-Tune results
+  tab5_comp::TuneResult tr{};
+  if (tab5_comp::poll_tune(g_seen_tune_seq, tr) && tr.count > 0) {
+    std::vector<AtcFeed> next;
+    next.reserve((size_t) tr.count);
+    for (int i = 0; i < tr.count; i++) {
+      next.push_back({tr.feeds[i].label, tr.feeds[i].freq, tr.feeds[i].url, tr.feeds[i].backup});
+    }
+    g_feeds = std::move(next);
+    g_atc_idx = 0;
+    g_vol_toast_until_ms = 0;
+    char tb[80];
+    if (tr.dist_mi >= 0.0f) {
+      snprintf(tb, sizeof(tb), "ATC: %s %s (%.1fmi)", tr.airport, tr.name, tr.dist_mi);
+    } else {
+      snprintf(tb, sizeof(tb), "ATC: %s %s", tr.airport, tr.name);
+    }
+    g_tune_summary = tb;
+    if (tr.auto_play) {
+      g_atc_playing = true;
+      sync_atc_ui();
+      start_current_feed(true);
+    } else {
+      sync_atc_ui();
+    }
+    if (g_cur_sel_hex.empty() && g_meta_lbl) {
+      lv_label_set_text(g_meta_lbl, g_tune_summary.c_str());
+      lv_obj_set_style_text_color(g_meta_lbl, lv_color_hex(0x4DE8FF), 0);
+    }
+  }
+
+  // 3. Consume FAA Status Bar results
+  tab5_comp::StatusResult sr{};
+  if (tab5_comp::poll_status(g_seen_status_seq, sr) && g_faa_lbl) {
+    lv_label_set_text(g_faa_lbl, sr.summary);
+    uint32_t col = (sr.severity >= 2) ? 0xFF4040 : (sr.severity == 1 ? 0xFFD24A : 0x00E66E);
+    lv_obj_set_style_text_color(g_faa_lbl, lv_color_hex(col), 0);
+  }
+
+  // 4. Hide companion right-panel rows whenever SYS / LIST / SPEC overlays occupy that area
+  bool hide_panel_rows = info_on || list_on || spec_on;
+  if (g_meta_lbl) {
+    if (hide_panel_rows) lv_obj_add_flag(g_meta_lbl, LV_OBJ_FLAG_HIDDEN);
+    else                 lv_obj_clear_flag(g_meta_lbl, LV_OBJ_FLAG_HIDDEN);
+  }
+  if (g_faa_lbl) {
+    if (hide_panel_rows) lv_obj_add_flag(g_faa_lbl, LV_OBJ_FLAG_HIDDEN);
+    else                 lv_obj_clear_flag(g_faa_lbl, LV_OBJ_FLAG_HIDDEN);
+  }
+
+  // 5. Track selected aircraft hex changes -> request rich metadata + photo
+  std::string new_hex;
+  if (!sel_cs.empty() && sel_hex_num != 0) {
+    char hb[8];
+    snprintf(hb, sizeof(hb), "%06x", (unsigned) (sel_hex_num & 0xFFFFFFu));
+    new_hex = hb;
+  }
+  if (new_hex != g_cur_sel_hex) {
+    g_cur_sel_hex = new_hex;
+    g_photo_dismissed = false;
+    g_photo_ready_for_sel = false;
+    if (g_photo_card) lv_obj_add_flag(g_photo_card, LV_OBJ_FLAG_HIDDEN);
+    if (new_hex.empty()) {
+      if (g_meta_lbl) {
+        lv_label_set_text(g_meta_lbl, g_tune_summary.c_str());
+        lv_obj_set_style_text_color(g_meta_lbl, lv_color_hex(0x4DE8FF), 0);
+      }
+    } else {
+      if (g_meta_lbl) {
+        lv_label_set_text(g_meta_lbl, "");
+      }
+      if (wifi_up) tab5_comp::request_aircraft(sel_hex_num, sel_cs);
+    }
+  }
+
+  // 6. Consume Aircraft Metadata results
+  tab5_comp::AircraftMeta am{};
+  if (tab5_comp::poll_aircraft(g_seen_ac_seq, am) && g_meta_lbl) {
+    if (!g_cur_sel_hex.empty() && g_cur_sel_hex == am.hex) {
+      std::string line;
+      if (am.special[0]) {
+        line += "[";
+        line += am.special;
+        line += "] ";
+      }
+      if (am.op[0]) line += am.op;
+      if (am.reg[0]) {
+        if (!line.empty()) line += "  ";
+        line += am.reg;
+      }
+      if (am.model[0]) {
+        if (!line.empty()) line += "  ";
+        line += am.model;
+      }
+      lv_label_set_text(g_meta_lbl, line.c_str());
+      uint32_t col = 0x9AE6B4;
+      if (strcmp(am.special, "MILITARY") == 0 || strcmp(am.special, "MEDEVAC") == 0 ||
+          strcmp(am.special, "POLICE") == 0) {
+        col = 0xFF5555;
+      } else if (strcmp(am.special, "GOV") == 0 || strcmp(am.special, "HEAVY") == 0) {
+        col = 0xFFD24A;
+      }
+      lv_obj_set_style_text_color(g_meta_lbl, lv_color_hex(col), 0);
+    }
+  }
+
+  // 7. Consume decoded Hardware-JPEG Photo results
+  tab5_comp::PhotoState ph{};
+  if (tab5_comp::poll_photo(g_seen_photo_seq, ph) && ph.valid && tab5_comp::g_disp_rgb565) {
+    if (!g_cur_sel_hex.empty() && g_cur_sel_hex == ph.hex && g_photo_img && g_photo_card) {
+      g_photo_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+      g_photo_dsc.header.cf = LV_COLOR_FORMAT_RGB565;
+      g_photo_dsc.header.flags = 0;
+      g_photo_dsc.header.w = ph.w;
+      g_photo_dsc.header.h = ph.h;
+      g_photo_dsc.header.stride = (uint16_t) (ph.w * 2);
+      g_photo_dsc.header.reserved_2 = 0;
+      g_photo_dsc.data_size = (uint32_t) ph.w * (uint32_t) ph.h * 2;
+      g_photo_dsc.data = tab5_comp::g_disp_rgb565;
+
+      ::lv_image_set_src(g_photo_img, (const void *) nullptr);
+      ::lv_image_set_src(g_photo_img, (const void *) &g_photo_dsc);
+      lv_obj_invalidate(g_photo_img);
+
+      if (g_photo_credit_l) {
+        lv_label_set_text(g_photo_credit_l, ph.credit[0] ? ph.credit : "airport-data.com");
+      }
+      g_photo_ready_for_sel = true;
+    }
+  }
+
+  // Show/hide PiP photo card cleanly
+  if (g_photo_card) {
+    bool show_photo = g_photo_ready_for_sel && !g_photo_dismissed && !g_cur_sel_hex.empty();
+    if (show_photo) {
+      lv_obj_clear_flag(g_photo_card, LV_OBJ_FLAG_HIDDEN);
+      lv_obj_move_foreground(g_photo_card);
+    } else {
+      lv_obj_add_flag(g_photo_card, LV_OBJ_FLAG_HIDDEN);
     }
   }
 }
@@ -472,20 +825,15 @@ inline void spotter_scan(const std::vector<std::string> &cs, const std::vector<f
 }
 
 // ---- BMI270 Auto-Rotate 180° (Landscape 90° <-> 270°) ----
-// Gravity axis along landscape height flips sign between upright and upside-down.
-// Hysteresis: requires > 0.65g on the landscape-vertical axis for 3 consecutive ticks (~3s).
 inline int g_rot_hold = 0;
 inline bool g_rot_want = false;
 
 inline void autorot_tick(float ax, float ay, float az, bool cur_flip) {
   if (!g_autorot_on || std::isnan(ax) || std::isnan(ay)) return;
-  // Ignore when lying flat on a table (|az| > 0.80g)
   if (!std::isnan(az) && fabsf(az) > 0.80f) {
     g_rot_hold = 0;
     return;
   }
-  // Tab5 portrait sensor X axis aligns with landscape vertical (90°/270°).
-  // Strict hysteresis (when explicitly enabled): >0.85g for 4 consecutive seconds.
   if (fabsf(ax) < 0.85f) {
     g_rot_hold = 0;
     return;

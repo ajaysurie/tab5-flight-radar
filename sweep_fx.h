@@ -1390,7 +1390,11 @@ inline void create(lv_obj_t *canvas, const lv_font_t *f) {
   lv_obj_set_size(g_box, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
   const int lh = lv_font_get_line_height(f);
   const int pitch = lh * 85 / 100, sw = lh / 2;   // 行距略壓,800 版整塊約 90px 高
+#if RADAR_PLAIN
+  static const char *T[6] = {"FEET", "40k+", "30k", "20k", "10k", "low"};
+#else
   static const char *T[6] = {"FL", "400+", "300", "200", "100", "<100"};
+#endif
   for (int r = 0; r < 6; r++) {
     // 第 r 列對應第 5-r 段;顏色直接跟 alt_rgb 拿,色階只有一份
     uint32_t c = r == 0 ? 0x9AE6B4 : sweepfx::alt_rgb((5 - r) * 3048.0f + 1.0f);

@@ -1,6 +1,6 @@
 # ✈️ M5Stack Tab5 Flight Radar (ESPHome + LVGL 9)
 
-A live retro-ATC desktop flight radar for the **M5Stack Tab5 (`K145`, ESP32-P4 + 5.0" 1280×720 MIPI-DSI)** — featuring real-time ADS-B radar sweep, RainViewer weather echo, **onboard LiveATC radio streaming**, **2-finger pinch-to-zoom**, **overhead & heavy-jet spotter alerts**, **real 2S battery % gauge**, and **offline route city names**.
+A live retro-ATC desktop flight radar for the **M5Stack Tab5 (`K145`, ESP32-P4 + 5.0" 1280×720 MIPI-DSI)** — featuring real-time ADS-B radar sweep, RainViewer weather echo, **onboard LiveATC radio streaming**, **a card that says what is flying overhead**, **2-finger pinch-to-zoom**, **alerts for close and unusual planes**, and a **battery gauge**.
 
 > **Upstream attribution & license:** This project is a hardware port and enhancement of
 > [delphicchen/esp32_flight_radar](https://github.com/delphicchen/esp32_flight_radar) (`lvgl9` branch),
@@ -23,20 +23,28 @@ A live retro-ATC desktop flight radar for the **M5Stack Tab5 (`K145`, ESP32-P4 +
 - **Sensors:** `INA226` 2S NP-F550 battery monitor (`0x41`, 5 mΩ shunt), `BMI270` 6-axis IMU (`0x68`), `microSD` (4-bit SDMMC slot 0)
 
 ### Tab5 Additions Beyond Upstream
-- **Standalone LiveATC bar** (`LIVE ATC` | channel cycler | `V-` | `V+` | `SPOT ON`) with volume OSD (`VOL xx%`), automatic backup URL failover, and customizable Icecast MP3 stations in `tab5_extras.h`
-- **Optional Companion API (`tab5_companion.h`)** — set `companion_api_url` in your local overlay to unlock:
-  - **Auto-Tune (`AUTO`)** — automatically discovers the nearest LiveATC tower/ground/approach/ATIS feeds for your coordinates (or the selected aircraft's location) via `GET /api/tab5/tune?lat&lon`
-  - **Live FAA Delay & METAR Status Bar** — compact color-coded airport summary (`GET /api/tab5/status?airports=...`)
-  - **Rich Aircraft Metadata & Special Tags** — operator, registration, model, and `[MILITARY]` / `[POLICE]` / `[MEDEVAC]` / `[GOV]` / `[HEAVY]` highlights (`GET /api/tab5/aircraft?hex&cs`)
-  - **Hardware-Decoded Aircraft Photos** — 240×120 baseline JPEGs (`GET /api/tab5/photo?hex`) decoded directly on the ESP32-P4 JPEG engine (`esp_driver_jpeg`) with source credit (`airport-data.com`)
-- **On-screen Zoom Pill (`- | range | +`) + 2-finger pinch-to-zoom** (10 / 20 / 40 / 75 / 150 / 250 mi)
-- **Overhead (<4 mi) & Heavy/Military/Heli (<12 mi) Spotter Banner** (tap banner to lock onto aircraft; chime plays when radio is off)
-- **Live INA226 Battery % & Voltage Badge** next to the top-right Wi-Fi status icon
+- **A plain-words plane card** (`tab5_card.h`): the plane you tapped, or the nearest one when you haven't tapped any, such as "UPS 5086, Dallas-Fort Worth to Newark, 1,200 ft, 6.2 mi northeast". **DETAILS** and **WEATHER** open the original number and weather panels, and **BACK** returns
+- **Radar labels that keep clear of each other** (`label_fit.h`): flight names only, each in a spot where it covers nothing else. A name with no room is left out until there is some
+- **Tower radio** (`tab5_radio.h`): `RADIO`, then the channel button for a list of channels at each airport. When a stream drops it tries the backup, then the airport's other channels. Without a companion API it plays the stations in `default_feeds()`
+- **Optional Companion API (`tab5_companion.h`)**. Set `companion_api_url` in your local overlay to unlock:
+  - **Radio lists** for each of `companion_airports`, for home, and for the tower nearest the plane you tapped (`GET /api/tab5/tune?airport` or `?lat&lon`)
+  - **The leg being flown now**, with city names and the ticket number (`GET /api/flight/<callsign>`)
+  - **Airport delays** in words, with the FAA and METAR shorthand beside the numbers (`GET /api/tab5/status?airports=...`)
+  - **Operator, registration, model and special aircraft** such as military, police and medical flights (`GET /api/tab5/aircraft?hex&cs`)
+  - **Aircraft photos**: 240×120 baseline JPEGs (`GET /api/tab5/photo?hex`) decoded on the ESP32-P4 JPEG engine, with the source named (`airport-data.com`)
+- **On-screen zoom (`- | range | +`) and 2-finger pinch-to-zoom** (10 / 20 / 40 / 75 / 150 / 250 mi)
+- **Alerts** for planes within 4 miles, and for big, military and rotor aircraft within 12. Tap the banner to follow the plane. The chime plays when the radio is off
+- **Battery % and charging badge**. A restart briefly drops the charger's enable pin, which stops charging until the pin has been off for a second or more. The Tab5 now does that at startup and checks that current flows
+- **Volume, alerts and radio channel kept through a restart**. ESP32-P4 boards can crash while idle for reasons outside this project ([esphome#17924](https://github.com/esphome/esphome/issues/17924)), so the Tab5 also counts crashes (`Tab5 Crashes` on its web page) and picks the radio back up afterwards
 - **Offline City-Name Route Expansion** (`airport_cities.h`, e.g., `ICN-EWR  Seoul-Newark`)
 - **Backported & Fixed ESPHome 2026.6.5 Components:**
   - `components/st7123` — backported ST7123 touchscreen driver with boot-time FW probe (`1 = ST7121`, `3 = ST7123`)
   - `components/mipi_dsi` — added `M5STACK-TAB5-ST7121` display init sequence alongside `M5STACK-TAB5-ST7123`
   - `components/audio` — fixed `AudioDecoder::decode_mp3_()` 4,608-byte PCM minimum buffer for mono/MPEG 2.5 MP3 streams and capped `AudioReader::http_read_()` to 512-byte chunks for smooth 8 kbps live radio streaming
+
+### Tests
+
+`tools/run_tab5_test.sh` checks the wording, label placement and battery level on a computer. `tools/make_plain_names.mjs` rewrites `plain_names.h` from a Skytune checkout.
 
 ### Build & Flash (ESPHome `2026.6.*`)
 

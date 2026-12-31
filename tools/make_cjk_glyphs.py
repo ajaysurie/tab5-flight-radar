@@ -32,7 +32,7 @@ for hi in range(0xA4, 0xC7):
         except UnicodeDecodeError:
             continue
 
-punct = ",。、;:?!()「」『』—…‧"
+punct = "，。、；：？！()「」『』—…‧"
 write_yaml("cjk_glyphs.yaml", "".join(tc) + punct)
 
 # 簡體:GB2312 一級字庫(區 16–55),只留 Big5 集沒有的字

@@ -26,7 +26,7 @@ substitutions:
   default_units_imperial: "false"
 
   # 韌體版本,顯示在 SYS 頁最後一行。發版時改這裡(tools/build_release.sh 會核對跟 VERSION 一致)
-  fw_version: "v1.6.22-p4"
+  fw_version: "v1.6.24-p4"
 
 esphome:
   name: flight-radar
@@ -77,6 +77,7 @@ esphome:
     - sensors_hub.h        # #24 時鐘/感測器頁:數值登記 + 24h 曲線 + 卡片排版
     - ctrl_hub.h           # 時鐘頁 CTRL 模式:HA 裝置控制卡片(PLAN_CTRL.md)
     - alarm_ui.h           # 時鐘頁 ALARM 模式:鬧鐘卡片、strip 設定頁、SCAN(PLAN_ALARM.md)
+    - label_fit.h          # Finds each label a clear spot (boards built with RADAR_PLAIN)
     - sweep_fx.h           # 掃描線 CRT 餘暉:漸層扇形 + 飛機被掃到後的長餘暉
     - sensors_i2c.h        # #24 I2C 本地感測器自動偵測(匯流排 id: sens_i2c,見各板檔)
     - wifi_cfg.h           # #29 NETWORK 設定頁:游標/焦點、SSID 預填、SAVE 狀態列
@@ -1284,7 +1285,11 @@ script:
           clocksplit::show(!on);   // 大時鐘(時:分 + :秒 兩個標籤)
           if (on) lv_obj_clear_flag(id(list_clock_l), LV_OBJ_FLAG_HIDDEN);
           else    lv_obj_add_flag(id(list_clock_l), LV_OBJ_FLAG_HIDDEN);
+          #if RADAR_PLAIN
+          lv_label_set_text(id(list_handle_l), on ? LV_SYMBOL_DOWN "  BACK" : LV_SYMBOL_UP "  LIST");
+          #else
           lv_label_set_text(id(list_handle_l), on ? LV_SYMBOL_DOWN : LV_SYMBOL_UP);
+          #endif
       - script.execute: atc_panel_sync
       - script.execute: strips_update
 
@@ -1506,8 +1511,13 @@ script:
     then:
       - lambda: |-
           if (id(info_on)) return;   // 系統資訊顯示中,不覆蓋
+          #if RADAR_PLAIN
+          lv_label_set_text(id(sel_cs_l), "WEATHER");
+          lv_label_set_text(id(sel_route_l), "");
+          #else
           lv_label_set_text(id(sel_cs_l), "LOCAL WX");
           lv_label_set_text(id(sel_route_l), "TAP AIRCRAFT TO TRACK");
+          #endif
           if (!radar_bg::g_wx_valid) {
             lv_label_set_text(id(sel_l1), "WAITING FOR DATA ...");
             lv_label_set_text(id(sel_l2), "");
@@ -1877,7 +1887,7 @@ text_sensor:
   - platform: template
     name: Location Presets
     id: preset_list_ts
-    entity_category: config
+    entity_category: diagnostic   # 感測器不能用 config:HA 會拒絕加入這個實體
   # 時鐘頁 CTRL 診斷:HA 回報的原始屬性 / 最後一次服務呼叫(使用者回報問題時看這兩個)
   - platform: template
     name: Control States
@@ -2586,6 +2596,42 @@ interval:
               slot_i[k] = pend[q]; s_key[k] = pkey[q]; fresh[k] = true;
             }
           }
+          #if RADAR_PLAIN
+          // Names only, each where it covers nothing else. Worked out once a second for all planes together.
+          static labelfit::Spot s_spot[AC_SLOTS];
+          const bool fit = !atc && !ppi_act;
+          auto label_of = [&](int i) -> const std::string & {   // A tail number says more than "#ADA936"
+            return (id(ac_cs)[i][0] == '#' || id(ac_cs)[i][0] == '?') && i < (int) id(ac_reg).size() && !id(ac_reg)[i].empty() ? id(ac_reg)[i] : id(ac_cs)[i];
+          };
+          bool any_fresh = false;
+          for (int k = 0; k < AC_SLOTS; k++) {
+            if (fresh[k] || slot_i[k] < 0) s_spot[k] = labelfit::HIDDEN;
+            any_fresh |= fresh[k];
+          }
+          if (fit && (phase == 0 || force || any_fresh)) {
+            const lv_font_t *font = lv_obj_get_style_text_font(dbs[0], LV_PART_MAIN);
+            labelfit::Plane at[AC_SLOTS];
+            int slot_of[AC_SLOTS], planes = 0;
+            for (int k = 0; k < AC_SLOTS; k++) {
+              const int i = slot_i[k];
+              if (i < 0) continue;
+              float rad = id(ac_trk)[i] * 3.14159265f / 180.0f;
+              float vkm = id(ac_vel)[i] * dt / 1000.0f;
+              float e  = (id(ac_lon)[i] - lon0) * 111.320f * coslat + vkm * sinf(rad);
+              float no = (id(ac_lat)[i] - lat0) * 110.574f          + vkm * cosf(rad);
+              lv_point_t size;
+              lv_txt_get_size(&size, label_of(i).c_str(), font, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+              const bool picked = !id(sel_cs_g).empty() && id(ac_cs)[i] == id(sel_cs_g);
+              at[planes] = {RS(240) + (int) (e / rng * (float) RADAR_R), RS(240) - (int) (no / rng * (float) RADAR_R),
+                            (int) size.x, (int) size.y, picked ? -1 : (int) (e * e + no * no), s_spot[k]};
+              slot_of[planes++] = k;
+            }
+            // The zoom buttons, the height legend and the compass letters.
+            static const labelfit::Box TAKEN[] = {{28, 648, 182, 44}, {640, 588, 78, 130}, {345, 26, 28, 38}, {345, 662, 28, 38}, {28, 342, 30, 40}, {668, 342, 26, 40}};
+            labelfit::place(at, planes, {2, 2, 2 * RS(240) - 6, 2 * RS(240) - 6}, TAKEN, 6);
+            for (int k = 0; k < planes; k++) s_spot[slot_of[k]] = at[k].spot;
+          }
+          #endif
           for (int shown = 0; shown < AC_SLOTS; shown++) {   // shown = 格位編號
             const int i = slot_i[shown];
             if (i < 0) continue;
@@ -2622,6 +2668,27 @@ interval:
             // 標籤避讓:ATC 模式且向量線朝右(航向 0~180)時,標籤翻到符號左側
             if (id(lbl_side).size() != AC_SLOTS) id(lbl_side).assign(AC_SLOTS, 0);
             bool lside = atc && sinf(rad) > 0.0f;
+          #if RADAR_PLAIN
+            if (atc && px > RS(360)) lside = true;    // Keep labels off the panel on the right
+            if (atc && px < RS(110)) lside = false;
+            if (fit) {
+              // The middle of the plane inside its 183x96 box, with room on the side its label is on.
+              const labelfit::Spot spot = s_spot[shown];
+              const bool left = spot == labelfit::LEFT || spot == labelfit::LEFT_UP || spot == labelfit::LEFT_DOWN;
+              const int ax = left ? RS(108) : spot == labelfit::ABOVE || spot == labelfit::BELOW ? RS(61) : RS(14), ay = RS(32);
+              lv_point_t size;
+              lv_txt_get_size(&size, label_of(i).c_str(), lv_obj_get_style_text_font(dbs[shown], LV_PART_MAIN), 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+              const labelfit::Box b = labelfit::label_at({ax, ay, (int) size.x, (int) size.y, 0, spot}, spot);
+              lvq::pos(imgs[shown], ax - 14, ay - 14);
+              lvq::pos(dbs[shown], b.x, b.y);
+              lvq::pos(marks[shown], px - ax, py - ay);
+              if (id(lbl_side)[shown] != 2) {
+                id(lbl_side)[shown] = 2;   // Neither side: the other views lay the box out again when they come back
+                lv_obj_set_width(dbs[shown], LV_SIZE_CONTENT);
+                lv_obj_set_style_text_align(dbs[shown], LV_TEXT_ALIGN_LEFT, 0);
+              }
+            } else
+          #endif
             if ((uint8_t) lside != id(lbl_side)[shown]) {
               id(lbl_side)[shown] = lside ? 1 : 0;
               lv_obj_set_pos(imgs[shown], (lside ? RS(108) : RS(14)) - 14, RS(20) - 14);
@@ -2636,7 +2703,11 @@ interval:
                 lv_obj_set_pos(dbs[shown], RS(32), RS(4));
               }
             }
+          #if RADAR_PLAIN
+            if (!ppi_sw && !fit) {
+          #else
             if (!ppi_sw) {
+          #endif
               // 圖示中心對準位置(左置標籤時符號在容器右側)
               // 以下 setter 一律「值有變才設」(sweep_fx.h 的 lvq):LVGL 8 同值也會失效整個標記容器
               lvq::pos(marks[shown], lside ? px - RS(108) : px - RS(14), py - RS(20));
@@ -2753,6 +2824,10 @@ interval:
                   snprintf(db + dl, sizeof(db) - dl, "\n%s", rt.c_str());
                 }
               }
+          #if RADAR_PLAIN
+            } else if (fit) {
+              snprintf(db, sizeof(db), "%s", s_spot[shown] == labelfit::HIDDEN ? "" : label_of(i).c_str());
+          #endif
             } else {
               snprintf(db, sizeof(db), "%s\n%03.0f %.0f", id(ac_cs)[i].c_str(),
                        id(ac_alt)[i] * 0.032808f, id(ac_vel)[i] * 1.9438f);

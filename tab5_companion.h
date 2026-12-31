@@ -3,11 +3,14 @@
 // Optional: compiled as a zero-overhead no-op when TAB5_COMPANION_URL is empty ("").
 //
 // Endpoints supported (see README.md for JSON contract):
-//   1. GET /api/tab5/tune?lat=<lat>&lon=<lon>        -> Auto-tune nearest LiveATC feeds (+ backup URLs)
+//   1. GET /api/tab5/tune?lat=<lat>&lon=<lon>        -> Nearest LiveATC feeds (+ backup URLs)
+//      GET /api/tab5/tune?airport=<code>             -> The same for one airport on the radio list
 //   2. GET /api/tab5/status?airports=EWR,JFK,LGA,TEB -> Live FAA delay + METAR flight-category summary
 //   3. GET /api/tab5/aircraft?hex=<hex>&cs=<cs>      -> Operator, reg, model, special tag, photo metadata
 //   4. GET /api/tab5/photo?hex=<hex>                 -> 240x120 baseline JPEG decoded via ESP32-P4 HW JPEG
+//   5. GET /api/flight/<callsign>                    -> Ticket number and the leg being flown now
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -22,6 +25,8 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "airport_cities.h"
+#include "plain_words.h"
 
 namespace tab5_comp {
 
@@ -32,14 +37,39 @@ static constexpr int PHOTO_MAX_H = 120;
 static constexpr size_t JPEG_IN_CAP = 32768;
 static constexpr size_t JPEG_OUT_CAP = 256 * 144 * 2;  // Rounded to 16px MCU multiples
 static constexpr int AC_CACHE_N = 16;
+static constexpr int TRIP_CACHE_N = 16;
+static constexpr uint32_t TRIP_FRESH_MS = 300000;
+static constexpr int LIST_MAX = 6;
+static constexpr uint32_t LIST_RETRY_MS = 60000;
 
 inline std::string g_base_url;
 inline std::string g_airports = "EWR,JFK,LGA,TEB";
+
+// The airports on the radio list, each fetched once.
+struct Listed {
+  std::string code;
+  uint32_t try_at = 0;
+  bool done = false;
+};
+inline std::vector<Listed> g_listed;
 
 inline void configure(const char *url, const char *airports) {
   g_base_url = url ? url : "";
   while (!g_base_url.empty() && g_base_url.back() == '/') g_base_url.pop_back();
   g_airports = (airports && airports[0]) ? airports : "EWR,JFK,LGA,TEB";
+  g_listed.clear();
+  for (size_t at = 0; at < g_airports.size() && g_listed.size() < LIST_MAX;) {
+    const size_t end = std::min(g_airports.find(',', at), g_airports.size());
+    if (end > at) g_listed.push_back({g_airports.substr(at, end - at)});
+    at = end + 1;
+  }
+}
+
+// What people here call an airport. "New York" could be either of two.
+inline std::string airport_name(const std::string &code) {
+  if (code == "JFK") return "JFK";
+  const char *city = tab5_cities::lookup(code);
+  return city ? city : code;
 }
 
 inline bool enabled() { return !g_base_url.empty(); }
@@ -52,7 +82,6 @@ struct FeedItem {
 };
 
 struct TuneResult {
-  uint32_t seq = 0;
   bool auto_play = false;
   char airport[8]{};
   char name[48]{};
@@ -65,6 +94,16 @@ struct StatusResult {
   uint32_t seq = 0;
   int severity = 0;  // 0 = OK/VFR (green), 1 = delay/MVFR/? (amber), 2 = GND STOP/IFR (red)
   char summary[160]{};
+  plain::News news{};
+};
+
+// What a callsign is flying right now. Answered is false when the lookup itself failed.
+struct TripResult {
+  uint32_t seq = 0;
+  uint32_t at_ms = 0;
+  std::string callsign;
+  bool answered = false;
+  plain::Trip trip;
 };
 
 struct AircraftMeta {
@@ -94,7 +133,8 @@ inline SemaphoreHandle_t g_mtx = nullptr;
 inline bool g_started = false;
 inline volatile bool g_wifi_up = false;
 
-inline TuneResult g_tune{};
+inline std::vector<TuneResult> g_tunes;
+inline TripResult g_trip{};
 inline StatusResult g_status{};
 inline AircraftMeta g_ac{};
 inline PhotoState g_photo{};
@@ -106,6 +146,7 @@ inline float g_req_tune_lat = 0.0f;
 inline float g_req_tune_lon = 0.0f;
 inline bool g_req_tune_play = false;
 
+inline std::string g_req_trip;
 inline bool g_req_status = false;
 
 inline bool g_req_ac = false;
@@ -115,6 +156,8 @@ inline char g_req_ac_cs[16]{};
 // Small RAM LRU cache for aircraft metadata (avoids repeat HTTPS calls when re-tapping a plane)
 inline AircraftMeta g_ac_cache[AC_CACHE_N]{};
 inline int g_ac_cache_head = 0;
+inline TripResult g_trip_cache[TRIP_CACHE_N]{};
+inline int g_trip_cache_head = 0;
 
 // ---- Helpers ----
 static inline const std::string &base_url() { return g_base_url; }
@@ -242,19 +285,18 @@ static inline bool ensure_jpeg_engine() {
 }
 
 // ---- Endpoint Handlers (called only from worker task) ----
-static inline void do_tune(float lat, float lon, bool auto_play) {
-  char url[220];
-  snprintf(url, sizeof(url), "%s/api/tab5/tune?lat=%.4f&lon=%.4f",
-           base_url().c_str(), lat, lon);
+static inline bool do_tune(const std::string &query, bool auto_play) {
+  const std::string url = base_url() + "/api/tab5/tune?" + query;
   std::string body;
   int st = -1;
-  if (!http_get_json(url, body, st)) {
-    ESP_LOGW(TAG, "tune HTTP %d: %s", st, url);
-    return;
+  if (!http_get_json(url.c_str(), body, st)) {
+    ESP_LOGW(TAG, "tune HTTP %d: %s", st, url.c_str());
+    return st == 404;
   }
-  TuneResult res{};
+  static TuneResult res;  // Only the worker task runs this, and its stack is small.
+  res = {};
   res.auto_play = auto_play;
-  bool ok = esphome::json::parse_json(body, [&](JsonObject root) -> bool {
+  const bool ok = esphome::json::parse_json(body, [&](JsonObject root) -> bool {
     snprintf(res.airport, sizeof(res.airport), "%s", (const char *) (root["airport"] | ""));
     snprintf(res.name, sizeof(res.name), "%s", (const char *) (root["name"] | ""));
     if (!root["dist_mi"].isNull()) res.dist_mi = root["dist_mi"].as<float>();
@@ -275,16 +317,51 @@ static inline void do_tune(float lat, float lon, bool auto_play) {
     }
     return true;
   });
-  if (!ok || res.count == 0) {
-    ESP_LOGW(TAG, "tune returned 0 feeds for %.4f,%.4f", lat, lon);
-    return;
-  }
-  ESP_LOGI(TAG, "Auto-tuned %s (%s, %.1fmi): %d feeds, primary=%s",
-           res.airport, res.name, res.dist_mi, res.count, res.feeds[0].label);
+  if (!ok) return false;
+  ESP_LOGI(TAG, "Radio: %s (%s) has %d channels", res.airport, res.name, res.count);
+  if (res.count == 0) return true;
   xSemaphoreTake(g_mtx, portMAX_DELAY);
-  res.seq = g_tune.seq + 1;
-  g_tune = res;
+  g_tunes.push_back(res);
   xSemaphoreGive(g_mtx);
+  return true;
+}
+
+static inline void publish_trip(TripResult t) {
+  xSemaphoreTake(g_mtx, portMAX_DELAY);
+  t.seq = g_trip.seq + 1;
+  g_trip = std::move(t);
+  xSemaphoreGive(g_mtx);
+}
+
+static inline void do_trip(const std::string &callsign) {
+  for (const TripResult &hit : g_trip_cache)
+    if (hit.callsign == callsign && millis() - hit.at_ms < TRIP_FRESH_MS) return publish_trip(hit);
+  TripResult t;
+  t.callsign = callsign;
+  t.at_ms = millis();
+  std::string body;
+  int st = -1;
+  if (http_get_json((base_url() + "/api/flight/" + callsign).c_str(), body, st)) {
+    t.answered = esphome::json::parse_json(body, [&](JsonObject root) -> bool {
+      auto text = [](JsonVariant v) { return plain::ascii(v | ""); };
+      t.trip.number = text(root["number"]);
+      t.trip.airline = text(root["airline"]);
+      JsonObject route = root["route"];
+      if (!route.isNull()) {
+        t.trip.from = text(route["origin"]["city"]);
+        t.trip.to = text(route["destination"]["city"]);
+      }
+      return true;
+    });
+  } else {
+    t.answered = st == 400 || st == 404;  // Not an airline flight, or nobody lists it.
+  }
+  ESP_LOGI(TAG, "trip %s: HTTP %d, %s to %s", callsign.c_str(), st, t.trip.from.c_str(), t.trip.to.c_str());
+  if (t.answered) {
+    g_trip_cache[g_trip_cache_head] = t;
+    g_trip_cache_head = (g_trip_cache_head + 1) % TRIP_CACHE_N;
+  }
+  publish_trip(std::move(t));
 }
 
 static inline void do_status() {
@@ -311,14 +388,18 @@ static inline void do_status() {
       sev = 1;
     }
     JsonArray arr = root["airports"].as<JsonArray>();
+    plain::Airport list[LIST_MAX];
+    int listed = 0;
     if (!arr.isNull()) {
       for (JsonVariant v : arr) {
         JsonObject o = v.as<JsonObject>();
-        if (!o["delay"].isNull() && o["delay"].as<bool>()) {
-          if (sev < 1) sev = 1;
-        }
+        const bool known = !o["delay"].isNull();
+        const bool late = known && o["delay"].as<bool>();
+        if (late && sev < 1) sev = 1;
+        if (listed < LIST_MAX) list[listed++] = {airport_name(o["code"] | ""), known, late, o["detail"] | ""};
       }
     }
+    res.news = plain::delays(list, listed);
     res.severity = sev;
     return true;
   });
@@ -332,9 +413,10 @@ static inline void do_status() {
 
 static inline void do_photo(const char *hex, const char *photo_url, const char *credit) {
   if (!hex || !hex[0] || !ensure_jpeg_engine()) return;
-  // Skip re-downloading if already holding this exact hex's decoded photo
+  // Already holding this plane's photo: hand it over again instead of downloading it
   xSemaphoreTake(g_mtx, portMAX_DELAY);
   bool already = (g_photo.valid && strcmp(g_photo.hex, hex) == 0);
+  if (already) g_photo.seq++;
   xSemaphoreGive(g_mtx);
   if (already) return;
 
@@ -462,6 +544,12 @@ static inline void do_aircraft(const char *hex, const char *cs) {
   }
 }
 
+static inline Listed *next_listed(uint32_t now) {
+  for (Listed &l : g_listed)
+    if (!l.done && (l.try_at == 0 || (int32_t) (now - l.try_at) >= 0)) return &l;
+  return nullptr;
+}
+
 static inline void worker_task(void *) {
   uint32_t last_status_ms = 0;
   for (;;) {
@@ -472,6 +560,8 @@ static inline void worker_task(void *) {
 
     bool want_tune = false, tune_play = false;
     float tlat = 0.0f, tlon = 0.0f;
+    std::string want_trip;
+    Listed *want_listed = nullptr;
     bool want_status = false;
     bool want_ac = false;
     char ahex[8]{}, acs[16]{};
@@ -484,11 +574,15 @@ static inline void worker_task(void *) {
       tlon = g_req_tune_lon;
       tune_play = g_req_tune_play;
       g_req_tune = false;
+    } else if (!g_req_trip.empty()) {
+      want_trip.swap(g_req_trip);
     } else if (g_req_ac) {
       want_ac = true;
       snprintf(ahex, sizeof(ahex), "%s", g_req_ac_hex);
       snprintf(acs, sizeof(acs), "%s", g_req_ac_cs);
       g_req_ac = false;
+    } else if (Listed *next = next_listed(now)) {
+      want_listed = next;
     } else if (g_req_status || last_status_ms == 0 || (now - last_status_ms) >= 300000UL) {
       want_status = true;
       g_req_status = false;
@@ -496,7 +590,14 @@ static inline void worker_task(void *) {
     xSemaphoreGive(g_mtx);
 
     if (want_tune) {
-      do_tune(tlat, tlon, tune_play);
+      char query[48];
+      snprintf(query, sizeof(query), "lat=%.4f&lon=%.4f", tlat, tlon);
+      do_tune(query, tune_play);
+    } else if (!want_trip.empty()) {
+      do_trip(want_trip);
+    } else if (want_listed) {
+      want_listed->done = do_tune("airport=" + want_listed->code, false);
+      want_listed->try_at = millis() + LIST_RETRY_MS;
     } else if (want_ac) {
       do_aircraft(ahex, acs);
     } else if (want_status) {
@@ -513,7 +614,7 @@ inline void start() {
   if (!enabled() || g_started) return;
   g_started = true;
   g_mtx = xSemaphoreCreateMutex();
-  xTaskCreatePinnedToCore(worker_task, "tab5_comp", 8192, nullptr, 2, nullptr, 1);
+  xTaskCreatePinnedToCore(worker_task, "tab5_comp", 10240, nullptr, 2, nullptr, 1);
   ESP_LOGI(TAG, "Companion API worker started: %s (airports=%s)",
            g_base_url.c_str(), g_airports.c_str());
 }
@@ -541,17 +642,34 @@ inline void request_aircraft(uint32_t hex_num, const std::string &cs) {
   xSemaphoreGive(g_mtx);
 }
 
-inline bool poll_tune(uint32_t &seen_seq, TuneResult &out) {
-  if (!enabled() || !g_mtx) return false;
-  bool changed = false;
-  if (xSemaphoreTake(g_mtx, 0) == pdTRUE) {
-    if (g_tune.seq != seen_seq) {
-      out = g_tune;
-      seen_seq = g_tune.seq;
-      changed = true;
-    }
-    xSemaphoreGive(g_mtx);
+inline void request_trip(const std::string &callsign) {
+  if (!enabled() || !g_mtx) return;
+  char safe[32];
+  url_encode_simple(callsign.c_str(), safe, sizeof(safe));
+  xSemaphoreTake(g_mtx, portMAX_DELAY);
+  g_req_trip = safe;
+  xSemaphoreGive(g_mtx);
+}
+
+inline bool poll_tune(TuneResult &out) {
+  if (!enabled() || !g_mtx || xSemaphoreTake(g_mtx, 0) != pdTRUE) return false;
+  const bool any = !g_tunes.empty();
+  if (any) {
+    out = g_tunes.front();
+    g_tunes.erase(g_tunes.begin());
   }
+  xSemaphoreGive(g_mtx);
+  return any;
+}
+
+inline bool poll_trip(uint32_t &seen_seq, TripResult &out) {
+  if (!enabled() || !g_mtx || xSemaphoreTake(g_mtx, 0) != pdTRUE) return false;
+  const bool changed = g_trip.seq != seen_seq;
+  if (changed) {
+    out = g_trip;
+    seen_seq = g_trip.seq;
+  }
+  xSemaphoreGive(g_mtx);
   return changed;
 }
 

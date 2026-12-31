@@ -12,12 +12,26 @@
 #  Resolution / panel model / silicon rev come from radar-m5-tab5.yaml.
 # =====================================================================
 
+substitutions:
+  # Everything the radar knows this second, as a tab5::Sky.
+  tab5_sky: >-
+    {id(ac_cs), id(ac_ty), id(ac_reg), id(ac_desc), id(ac_lat), id(ac_lon), id(ac_alt), id(ac_vel), id(ac_trk),
+    id(ac_vr), id(ac_hex), id(sel_cs_g), id(home_lat).state, id(home_lon).state, id(radar_range).state,
+    id(fetch_ms) > 0 ? (millis() - id(fetch_ms)) / 1000.0f : 0.0f, id(units_imperial),
+    wifi::global_wifi_component->is_connected(), id(atc_player).state == media_player::MEDIA_PLAYER_STATE_PLAYING}
+
 esphome:
   includes:
     - p4_restart.h          # Full digital-core RTC WDT reset on esp_restart() (prevents C6 SDIO hang after OTA)
     - airport_cities.h      # Offline IATA/ICAO -> city name lookup for selected flight routes
+    - plain_names.h         # Airline and aircraft names (tools/make_plain_names.mjs)
+    - plain_words.h         # Everyday wording for the card, alerts and radio list
+    - charger.h             # Battery level and charging
     - tab5_companion.h      # Optional Companion API (Auto-Tune ATC, FAA status bar, aircraft metadata + HW JPEG photos)
-    - tab5_extras.h         # LiveATC audio UI, Zoom pill + pinch, Overhead/Heavy Spotter, Battery %, IMU flip
+    - tab5_ui.h
+    - tab5_radio.h          # Tower radio and its channel list
+    - tab5_card.h           # The plane card
+    - tab5_extras.h         # Zoom pill + pinch, alerts, battery %, IMU flip
   platformio_options:
     build_flags:
       - "-DSCREEN_W=${disp_w}"
@@ -27,6 +41,7 @@ esphome:
       - "-DSHOT_SWAP_BYTES=0"      # display & LVGL both little_endian -> native RGB565
       - "-DRADAR_SHOT_ROT=90"      # matches lvgl: rotation: 90° (g_shot_flip swaps 90 <-> 270)
       - "-DRADAR_LOCAL_SPK=1"      # onboard ES8388 + 1W speaker -> LOCAL SPEAKER alarm option
+      - "-DRADAR_PLAIN=1"          # Names only on the radar, each in a clear spot; heights in feet
       - "-DRADAR_SD_EXT=1"         # microSD mounted at /sdcard via sd_storage
 
 external_components:
@@ -107,6 +122,22 @@ pi4ioe5v6408:
     address: 0x44
 
 # ---- Power rails & peripheral control switches ----
+# Kept through a restart
+globals:
+  - { id: tab5_volume, type: float, restore_value: true, initial_value: '0.80f' }
+  - { id: tab5_alerts, type: bool, restore_value: true, initial_value: 'true' }
+  - { id: tab5_feed, type: std::string, restore_value: true, max_restore_data_length: 40 }
+  - { id: tab5_playing, type: bool, restore_value: true, initial_value: 'false' }
+  - { id: tab5_crashes, type: int, restore_value: true, initial_value: '0' }
+  - { id: tab5_crash_at, type: uint32_t, restore_value: true, initial_value: '0' }
+
+text_sensor:
+  - platform: template
+    name: "Tab5 Crashes"
+    id: tab5_crashes_text
+    entity_category: diagnostic
+    update_interval: never
+
 switch:
   - platform: gpio
     id: wifi_power
@@ -134,7 +165,9 @@ switch:
     pin:
       pi4ioe5v6408: pi4ioe2
       number: 7
-    restore_mode: ALWAYS_ON
+    # Every restart blinks this pin, and a blink of half a second or less stops the charger for good. It
+    # starts again after a second or more off, which tab5_start_charger sees to.
+    restore_mode: ALWAYS_OFF
     internal: true
   - platform: gpio
     id: spk_pa
@@ -316,9 +349,9 @@ button:
                    dir, out, him, inp,
                    id(raw_spk)->is_failed() ? 1 : 0,
                    id(spk_mixer)->status_has_error() ? 1 : 0,
-                   tab5::g_on_atc_play != nullptr ? 1 : 0,
+                   tab5::g_on_play != nullptr ? 1 : 0,
                    tab5::g_on_range_set != nullptr ? 1 : 0,
-                   tab5::g_on_vol_set != nullptr ? 1 : 0);
+                   tab5::g_on_volume != nullptr ? 1 : 0);
       - script.execute: tab5_spot_chime
   - platform: template
     name: "Tab5 Next Aircraft"
@@ -332,8 +365,8 @@ button:
             if (!id(sel_cs_g).empty() && id(ac_cs)[k] == id(sel_cs_g)) { cur = k; break; }
           }
           int next = (cur + 1) % n;
-          id(select_slot).execute(next);
-          ESP_LOGI("tab5", "Cycle aircraft -> slot %d/%d (%s) heap=%uK psram=%uK",
+          id(select_index).execute(next);
+          ESP_LOGI("tab5", "Cycle aircraft -> %d/%d (%s) heap=%uK psram=%uK",
                    next, n, id(ac_cs)[next].c_str(),
                    (unsigned) (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
                    (unsigned) (heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
@@ -345,6 +378,11 @@ script:
     then:
       - lambda: |-
           if (tab5::g_built) return;
+          id(tab5_start_charger).execute();
+          tab5::g_vol = id(tab5_volume);
+          tab5::g_alerts_on = id(tab5_alerts);
+          tab5::g_saved_feed = id(tab5_feed);
+          tab5::g_feed = std::max(tab5::find_feed(tab5::g_saved_feed), 0);
           id(spk_pa).turn_on();
           id(es8388_dac)->set_dac_output(es8388::DAC_OUTPUT_LINE1);
           id(es8388_dac)->write_byte(es8388::ES8388_DACCONTROL24, 0x1E);  // LOUT1 0dB (clean, avoids BOD peak)
@@ -359,12 +397,30 @@ script:
             call.set_value(km);
             call.perform();
           };
-          tab5::g_on_select_ac = [](int idx) { id(select_slot).execute(idx); };
+          tab5::g_on_pick = [](const std::string &cs) {
+            if (id(sel_cs_g) == cs) return;
+            for (size_t k = 0; k < id(ac_cs).size(); k++)
+              if (id(ac_cs)[k] == cs) return id(select_index).execute((int) k);
+          };
+          tab5::g_on_unpick = []() {
+            id(sel_cs_g).clear();
+            id(spec_on) = false;
+            id(show_weather).execute();
+            id(atc_panel_sync).execute();
+          };
+          tab5::g_route_codes = [](const std::string &cs) { return radar_bg::route_cache_get(cs); };
+          tab5::g_on_radio_saved = []() {
+            id(tab5_volume) = tab5::g_vol;
+            id(tab5_alerts) = tab5::g_alerts_on;
+            id(tab5_feed) = tab5::g_saved_feed;
+            id(tab5_playing) = tab5::g_playing;
+            tab5::g_unsaved = 2;
+          };
           tab5::g_on_flip_set = [](bool flip) {
             id(rot_flip) = flip;
             id(disp_flip_apply).execute();
           };
-          tab5::g_on_atc_play = [](const char *url) {
+          tab5::g_on_play = [](const char *url) {
             ESP_LOGI("tab5", "LiveATC play: %s", url);
             id(alarm_tone).stop();  // Never let RTTTL collide with or tear down the LiveATC mixer
             id(spk_pa).turn_on();
@@ -377,23 +433,23 @@ script:
             call.set_media_url(url);
             call.perform();
           };
-          tab5::g_on_atc_stop = []() {
+          tab5::g_on_stop = []() {
             ESP_LOGI("tab5", "LiveATC stop");
             auto call = id(atc_player).make_call();
             call.set_command(media_player::MEDIA_PLAYER_COMMAND_STOP);
             call.perform();
           };
-          tab5::g_on_vol_set = [](float vol) {
+          tab5::g_on_volume = [](float vol) {
             auto call = id(atc_player).make_call();
             call.set_volume(vol);
             call.perform();
-            if (!tab5::g_atc_playing) id(tab5_atc_click).execute();
+            if (!tab5::g_playing) id(tab5_atc_click).execute();
           };
           tab5::g_on_spot_chime = []() {
             // Only chime when LiveATC is off so RTTTL stop() never interrupts the live ATC stream
-            if (!tab5::g_atc_playing) id(tab5_spot_chime).execute();
+            if (!tab5::g_playing) id(tab5_spot_chime).execute();
           };
-          tab5::g_on_auto_tune = []() {
+          tab5::g_on_nearest_tower = []() {
             float lat = id(home_lat).state;
             float lon = id(home_lon).state;
             if (!id(sel_cs_g).empty()) {
@@ -417,11 +473,48 @@ script:
           tab5_comp::configure("${companion_api_url}", "${companion_airports}");
           tab5_comp::start();
           tab5::build(id(main_page)->obj,
-                      lv_obj_get_style_text_font(id(coords_label), LV_PART_MAIN),
-                      lv_obj_get_style_text_font(id(sel_l1), LV_PART_MAIN),
-                      lv_obj_get_style_text_font(id(cp_tinyfont_l), LV_PART_MAIN));
-          ESP_LOGI("tab5", "tab5_init complete: atc_cb=1 rng_cb=1 vol_cb=1 comp=%d",
-                   tab5_comp::enabled() ? 1 : 0);
+                      {lv_obj_get_style_text_font(id(sel_cs_l), LV_PART_MAIN),
+                       lv_obj_get_style_text_font(id(coords_label), LV_PART_MAIN),
+                       lv_obj_get_style_text_font(id(cp_tinyfont_l), LV_PART_MAIN)},
+                      id(status_label));
+          lv_obj_move_foreground((lv_obj_t *) id(list_handle));
+
+          // A crash restarts the Tab5 by itself. Pick up where it was, and keep count.
+          if (esp32::crash_handler_has_data()) {
+            esp32::crash_handler_log();
+            esp32::crash_handler_clear();
+            id(tab5_crashes)++;
+            id(tab5_crash_at) = 0;
+            tab5::g_unsaved = 2;
+          } else {
+            id(tab5_playing) = false;
+          }
+          ESP_LOGI("tab5", "tab5_init complete: comp=%d crashes=%d radio=%s",
+                   tab5_comp::enabled() ? 1 : 0, id(tab5_crashes), tab5::feed().key().c_str());
+
+  # The charger wakes about 4 s after being switched on, but roughly one time in nine it doesn't wake at all.
+  # Look whether current flows, and switch it again if not. Once it charges, the rest of the tries are skipped.
+  - id: tab5_start_charger
+    mode: single
+    then:
+      - repeat:
+          count: 8
+          then:
+            - if:
+                condition:
+                  lambda: 'return iteration == 0 || charger::waiting(id(battery_voltage).state, id(battery_current).state);'
+                then:
+                  - lambda: 'if (iteration > 0) ESP_LOGW("tab5", "Not charging yet, try %d", (int) iteration + 1);'
+                  - switch.turn_off: charge_enable
+                  - delay: 3s
+                  - switch.turn_on: charge_enable
+                  - delay: 20s   # The battery reading is up to 10 s old
+
+  - id: tab5_tick
+    mode: single
+    then:
+      - lambda: 'tab5::tick(${tab5_sky});'
+
   - id: local_ring_start
     mode: single
     then:
@@ -466,6 +559,18 @@ script:
 
 # ---- Periodic Tab5 updates (route city expansion, spotter, battery, zoom sync, IMU auto-rotate) ----
 interval:
+  # The card gets out of the way of the other pages at once, and follows a tap at once.
+  - interval: 100ms
+    then:
+      - lambda: |-
+          if (!tab5::g_built) return;
+          tab5::tick_note();
+          static std::string picked;
+          if (picked != id(sel_cs_g)) {
+            picked = id(sel_cs_g);
+            id(tab5_tick).execute();
+          }
+          tab5::sync_panels(id(info_on), id(list_on), id(spec_on));
   - interval: 1s
     then:
       - lambda: |-
@@ -473,30 +578,37 @@ interval:
             id(tab5_init).execute();
             return;
           }
+          // Settings normally reach flash once a minute. A crash sooner would bring back a radio just turned off.
+          if (tab5::g_unsaved > 0 && --tab5::g_unsaved == 0) global_preferences->sync();
           tab5::keep_foreground();
-          tab5::enhance_route_label(id(sel_route_l), id(info_on));
           tab5::sync_zoom_label(id(radar_range).state, id(units_imperial));
           tab5::autorot_tick(id(imu_ax).state, id(imu_ay).state, id(imu_az).state, id(rot_flip));
-          uint32_t sel_hex = 0;
-          if (!id(sel_cs_g).empty()) {
-            for (size_t k = 0; k < id(ac_cs).size() && k < id(ac_hex).size(); k++) {
-              if (id(ac_cs)[k] == id(sel_cs_g)) { sel_hex = id(ac_hex)[k]; break; }
-            }
+          id(tab5_tick).execute();
+          tab5::enhance_route_label(id(sel_route_l), id(info_on));
+
+          // The clock isn't set yet when a crash is noticed, so its time is filled in here.
+          static bool told = false;
+          auto now = id(rtc_time).now();
+          if (!told && (now.is_valid() || id(tab5_crashes) == 0)) {
+            told = true;
+            if (id(tab5_crashes) > 0 && id(tab5_crash_at) == 0) id(tab5_crash_at) = (uint32_t) now.timestamp - millis() / 1000;
+            std::string text = "0";
+            if (id(tab5_crashes) > 0)
+              text = to_string(id(tab5_crashes)) + ", last " + ESPTime::from_epoch_local((time_t) id(tab5_crash_at)).strftime("%b %d %H:%M");
+            id(tab5_crashes_text).publish_state(text);
           }
-          bool media_playing = (id(atc_player).state == media_player::MEDIA_PLAYER_STATE_PLAYING);
-          bool wifi_ok = (wifi::global_wifi_component != nullptr && wifi::global_wifi_component->is_connected());
-          tab5::sync_companion(wifi_ok,
-                               id(home_lat).state, id(home_lon).state,
-                               id(sel_cs_g), sel_hex,
-                               id(info_on), id(list_on), id(spec_on),
-                               media_playing);
+          // Radio that was on when it crashed comes back once Wi-Fi does.
+          static bool resumed = false;
+          if (!resumed && wifi::global_wifi_component->is_connected() && millis() > 15000) {
+            resumed = true;
+            if (id(tab5_playing) && !tab5::g_playing) tab5::set_playing(true);
+          }
   - interval: 3s
     then:
       - lambda: |-
           if (!tab5::g_built) return;
           tab5::update_battery(id(battery_voltage).state, id(battery_current).state);
-          tab5::spotter_scan(id(ac_cs), id(ac_lat), id(ac_lon), id(ac_alt), id(ac_ty),
-                             id(home_lat).state, id(home_lon).state, id(units_imperial));
+          tab5::alert_scan(${tab5_sky});
 
 # ---- Backlight (GPIO22 LEDC PWM, active-high, 5 kHz per M5Tab5 BSP) ----
 output:

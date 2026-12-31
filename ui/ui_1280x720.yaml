@@ -4864,7 +4864,7 @@ lvgl:
               - label:
                   id: echo_btn_l
                   align: CENTER
-                  text: "ECHO"
+                  text: "RAIN"
                   text_font: font_small
                   text_color: 0x00C060
             on_click:
@@ -4894,7 +4894,7 @@ lvgl:
               - label:
                   id: atc_btn_l
                   align: CENTER
-                  text: "ATC"
+                  text: "TRAILS"
                   text_font: font_small
                   text_color: 0x00C060
             on_click:
@@ -4924,7 +4924,7 @@ lvgl:
               - label:
                   id: pwr_btn_l
                   align: CENTER
-                  text: "PWR"
+                  text: "LIGHT"
                   text_font: font_small
                   text_color: 0x00C060
             on_click:
@@ -4964,7 +4964,7 @@ lvgl:
               - label:
                   id: info_btn_l
                   align: CENTER
-                  text: "SYS"
+                  text: "SETUP"
                   text_font: font_small
                   text_color: 0x00C060
             on_click:
@@ -5135,7 +5135,7 @@ lvgl:
             y: 626
             width: 538
             long_mode: SCROLL
-            text: "SET OPENSKY CREDENTIALS"
+            text: "LOADING FLIGHTS"
             text_font: font_mono
             text_color: 0x6E8273
             clickable: true
@@ -5481,7 +5481,7 @@ lvgl:
                           id(atc_panel_sync).execute();
                         }
               # #23 回波透明度:放開滑桿才重建底圖(拖曳中不重建,底圖重建很重)
-              - label: { x: 15, y: 306, text: "ECHO", text_font: font_small, text_color: 0xE8A020 }
+              - label: { x: 15, y: 306, text: "RAIN", text_font: font_small, text_color: 0xE8A020 }
               - slider:
                   id: echo_opa_slider
                   x: 126
@@ -5550,7 +5550,7 @@ lvgl:
                   border_width: 2
                   border_color: 0xB07818
                   widgets:
-                    - label: { id: tab_atc_l, align: CENTER, text: "ATC CONF", text_font: font_small, text_color: 0xE8A020 }
+                    - label: { id: tab_atc_l, align: CENTER, text: "VIEW", text_font: font_small, text_color: 0xE8A020 }
                   on_click:
                     - lambda: 'id(sys_tab) = 1;'
                     - script.execute: atc_panel_sync
@@ -5571,7 +5571,7 @@ lvgl:
               - label:
                   id: list_handle_l
                   align: CENTER
-                  text: "\uF077"
+                  text: "\uF077  LIST"
                   text_font: montserrat_14
                   text_color: 0x00C060
             on_click:
